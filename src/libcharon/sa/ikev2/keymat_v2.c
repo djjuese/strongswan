@@ -580,6 +580,7 @@ METHOD(keymat_v2_t, derive_child_keys, bool,
 			case ENCR_CAMELLIA_CTR:
 			case ENCR_NULL_AUTH_AES_GMAC:
 			case ENCR_CHACHA20_POLY1305:
+			case ENCR_SM4_GCM_ICV16:
 				enc_size += 4;
 				break;
 			default:
