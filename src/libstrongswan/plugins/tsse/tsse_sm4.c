@@ -1,11 +1,13 @@
 /*
- * Native GM/T 0002-2012 SM4 Block Cipher, SM4-CBC Crypter, and SM4-GCM-16 AEAD
+ * High-Speed Native GM/T 0002-2012 SM4 Block Cipher, SM4-CBC Crypter,
+ * and SM4-GCM-16 AEAD (4x256 T-table SM4 + 4-bit Shoup Table GHASH).
  * Zero OpenSSL dependency.
  */
 
 #include "tsse_sm4.h"
 
 #include <crypto/iv/iv_gen_seq.h>
+#include <pthread.h>
 #include <string.h>
 
 static const uint8_t SM4_SBOX[256] = {
@@ -42,9 +44,26 @@ static const uint32_t SM4_CK[32] = {
 	0x10171e25U, 0x2c333a41U, 0x484f565dU, 0x646b7279U
 };
 
+/* Precomputed 32-bit T-tables (4 KB total, fits in L1D cache) */
+static uint32_t SM4_T0[256], SM4_T1[256], SM4_T2[256], SM4_T3[256];
+static pthread_once_t g_sm4_tables_once = PTHREAD_ONCE_INIT;
+
 static inline uint32_t rotl32(uint32_t x, unsigned int n)
 {
 	return (x << n) | (x >> (32 - n));
+}
+
+static void sm4_init_tables(void)
+{
+	for (int i = 0; i < 256; i++)
+	{
+		uint32_t s = SM4_SBOX[i];
+		uint32_t t3 = s ^ rotl32(s, 2) ^ rotl32(s, 10) ^ rotl32(s, 18) ^ rotl32(s, 24);
+		SM4_T3[i] = t3;
+		SM4_T2[i] = rotl32(t3, 8);
+		SM4_T1[i] = rotl32(t3, 16);
+		SM4_T0[i] = rotl32(t3, 24);
+	}
 }
 
 static inline uint32_t load_be32(const uint8_t *p)
@@ -61,6 +80,17 @@ static inline void store_be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)(v);
 }
 
+static inline uint64_t load_be64(const uint8_t *p)
+{
+	return ((uint64_t)load_be32(p) << 32) | (uint64_t)load_be32(p + 4);
+}
+
+static inline void store_be64(uint8_t *p, uint64_t v)
+{
+	store_be32(p,     (uint32_t)(v >> 32));
+	store_be32(p + 4, (uint32_t)(v));
+}
+
 static inline uint32_t sm4_tau(uint32_t a)
 {
 	return ((uint32_t)SM4_SBOX[(a >> 24) & 0xff] << 24) |
@@ -69,10 +99,12 @@ static inline uint32_t sm4_tau(uint32_t a)
 		   ((uint32_t)SM4_SBOX[(a      ) & 0xff]);
 }
 
-static inline uint32_t sm4_t_enc(uint32_t a)
+static inline uint32_t sm4_t_enc_fast(uint32_t a)
 {
-	uint32_t b = sm4_tau(a);
-	return b ^ rotl32(b, 2) ^ rotl32(b, 10) ^ rotl32(b, 18) ^ rotl32(b, 24);
+	return SM4_T0[(a >> 24) & 0xff] ^
+		   SM4_T1[(a >> 16) & 0xff] ^
+		   SM4_T2[(a >>  8) & 0xff] ^
+		   SM4_T3[(a      ) & 0xff];
 }
 
 static inline uint32_t sm4_t_key(uint32_t a)
@@ -83,35 +115,60 @@ static inline uint32_t sm4_t_key(uint32_t a)
 
 static void sm4_set_key(uint32_t rk[32], const uint8_t key[16])
 {
-	uint32_t k[36];
-	k[0] = load_be32(key + 0)  ^ SM4_FK[0];
-	k[1] = load_be32(key + 4)  ^ SM4_FK[1];
-	k[2] = load_be32(key + 8)  ^ SM4_FK[2];
-	k[3] = load_be32(key + 12) ^ SM4_FK[3];
-	for (int i = 0; i < 32; i++)
+	uint32_t k0, k1, k2, k3;
+	pthread_once(&g_sm4_tables_once, sm4_init_tables);
+
+	k0 = load_be32(key + 0)  ^ SM4_FK[0];
+	k1 = load_be32(key + 4)  ^ SM4_FK[1];
+	k2 = load_be32(key + 8)  ^ SM4_FK[2];
+	k3 = load_be32(key + 12) ^ SM4_FK[3];
+	for (int i = 0; i < 32; i += 4)
 	{
-		k[i + 4] = k[i] ^ sm4_t_key(k[i + 1] ^ k[i + 2] ^ k[i + 3] ^ SM4_CK[i]);
-		rk[i] = k[i + 4];
+		k0 ^= sm4_t_key(k1 ^ k2 ^ k3 ^ SM4_CK[i + 0]); rk[i + 0] = k0;
+		k1 ^= sm4_t_key(k2 ^ k3 ^ k0 ^ SM4_CK[i + 1]); rk[i + 1] = k1;
+		k2 ^= sm4_t_key(k3 ^ k0 ^ k1 ^ SM4_CK[i + 2]); rk[i + 2] = k2;
+		k3 ^= sm4_t_key(k0 ^ k1 ^ k2 ^ SM4_CK[i + 3]); rk[i + 3] = k3;
 	}
 }
 
-static void sm4_crypt_block(const uint32_t rk[32], const uint8_t in[16],
-							uint8_t out[16], bool decrypt)
+static inline void sm4_crypt_block_enc(const uint32_t rk[32], const uint8_t in[16],
+									   uint8_t out[16])
 {
-	uint32_t x[36];
-	x[0] = load_be32(in + 0);
-	x[1] = load_be32(in + 4);
-	x[2] = load_be32(in + 8);
-	x[3] = load_be32(in + 12);
-	for (int i = 0; i < 32; i++)
+	uint32_t x0 = load_be32(in + 0);
+	uint32_t x1 = load_be32(in + 4);
+	uint32_t x2 = load_be32(in + 8);
+	uint32_t x3 = load_be32(in + 12);
+	for (int i = 0; i < 32; i += 4)
 	{
-		uint32_t rki = decrypt ? rk[31 - i] : rk[i];
-		x[i + 4] = x[i] ^ sm4_t_enc(x[i + 1] ^ x[i + 2] ^ x[i + 3] ^ rki);
+		x0 ^= sm4_t_enc_fast(x1 ^ x2 ^ x3 ^ rk[i + 0]);
+		x1 ^= sm4_t_enc_fast(x2 ^ x3 ^ x0 ^ rk[i + 1]);
+		x2 ^= sm4_t_enc_fast(x3 ^ x0 ^ x1 ^ rk[i + 2]);
+		x3 ^= sm4_t_enc_fast(x0 ^ x1 ^ x2 ^ rk[i + 3]);
 	}
-	store_be32(out + 0,  x[35]);
-	store_be32(out + 4,  x[34]);
-	store_be32(out + 8,  x[33]);
-	store_be32(out + 12, x[32]);
+	store_be32(out + 0,  x3);
+	store_be32(out + 4,  x2);
+	store_be32(out + 8,  x1);
+	store_be32(out + 12, x0);
+}
+
+static inline void sm4_crypt_block_dec(const uint32_t rk[32], const uint8_t in[16],
+									   uint8_t out[16])
+{
+	uint32_t x0 = load_be32(in + 0);
+	uint32_t x1 = load_be32(in + 4);
+	uint32_t x2 = load_be32(in + 8);
+	uint32_t x3 = load_be32(in + 12);
+	for (int i = 31; i >= 0; i -= 4)
+	{
+		x0 ^= sm4_t_enc_fast(x1 ^ x2 ^ x3 ^ rk[i - 0]);
+		x1 ^= sm4_t_enc_fast(x2 ^ x3 ^ x0 ^ rk[i - 1]);
+		x2 ^= sm4_t_enc_fast(x3 ^ x0 ^ x1 ^ rk[i - 2]);
+		x3 ^= sm4_t_enc_fast(x0 ^ x1 ^ x2 ^ rk[i - 3]);
+	}
+	store_be32(out + 0,  x3);
+	store_be32(out + 4,  x2);
+	store_be32(out + 8,  x1);
+	store_be32(out + 12, x0);
 }
 
 /* ==================== SM4-CBC Crypter ==================== */
@@ -147,7 +204,7 @@ METHOD(crypter_t, cbc_encrypt, bool,
 		{
 			block[i] = data.ptr[off + i] ^ prev[i];
 		}
-		sm4_crypt_block(this->rk, block, out + off, false);
+		sm4_crypt_block_enc(this->rk, block, out + off);
 		memcpy(prev, out + off, 16);
 	}
 	return TRUE;
@@ -176,7 +233,7 @@ METHOD(crypter_t, cbc_decrypt, bool,
 	for (size_t off = 0; off < data.len; off += 16)
 	{
 		memcpy(ct, data.ptr + off, 16);
-		sm4_crypt_block(this->rk, ct, pt, true);
+		sm4_crypt_block_dec(this->rk, ct, pt);
 		for (int i = 0; i < 16; i++)
 		{
 			out[off + i] = pt[i] ^ prev[i];
@@ -213,6 +270,7 @@ crypter_t *tsse_sm4_cbc_create(encryption_algorithm_t algo, size_t key_size)
 	{
 		return NULL;
 	}
+	pthread_once(&g_sm4_tables_once, sm4_init_tables);
 	INIT(this,
 		.public = {
 			.encrypt = _cbc_encrypt,
@@ -227,50 +285,91 @@ crypter_t *tsse_sm4_cbc_create(encryption_algorithm_t algo, size_t key_size)
 	return &this->public;
 }
 
-/* ==================== SM4-GCM-16 AEAD (RFC 5282 / GM/T) ==================== */
+/* ==================== SM4-GCM-16 AEAD (4-bit Shoup GHASH) ==================== */
 
 #define SM4_GCM_SALT_LEN 4
 #define SM4_GCM_IV_LEN   8
 #define SM4_GCM_ICV_LEN  16
 
+/* 4-bit GF(2^128) reduction table for x^128 + x^7 + x^2 + x + 1 (0xe1) */
+static const uint64_t GHASH_LAST4[16] = {
+	0x0000000000000000ULL, 0x1c20000000000000ULL,
+	0x3840000000000000ULL, 0x2460000000000000ULL,
+	0x7080000000000000ULL, 0x6ca0000000000000ULL,
+	0x48c0000000000000ULL, 0x54e0000000000000ULL,
+	0xe100000000000000ULL, 0xfd20000000000000ULL,
+	0xd940000000000000ULL, 0xc560000000000000ULL,
+	0x9180000000000000ULL, 0x8da0000000000000ULL,
+	0xa9c0000000000000ULL, 0xb5e0000000000000ULL,
+};
+
 typedef struct {
 	aead_t public;
 	uint32_t rk[32];
-	uint8_t h[16];
+	uint64_t hh[16]; /* 4-bit Shoup table high 64 bits */
+	uint64_t hl[16]; /* 4-bit Shoup table low 64 bits */
 	uint8_t salt[SM4_GCM_SALT_LEN];
 	iv_gen_t *iv_gen;
 } private_sm4_gcm_t;
 
-static void gf128_mul(uint8_t x[16], const uint8_t y[16])
+static void ghash_init_table(private_sm4_gcm_t *this, const uint8_t h[16])
 {
-	uint8_t z[16] = {0};
-	uint8_t v[16];
-	memcpy(v, y, 16);
+	uint64_t vh = load_be64(h);
+	uint64_t vl = load_be64(h + 8);
 
-	for (int i = 0; i < 128; i++)
+	this->hh[0] = 0;
+	this->hl[0] = 0;
+	this->hh[8] = vh;
+	this->hl[8] = vl;
+
+	for (int i = 4; i > 0; i >>= 1)
 	{
-		if ((x[i >> 3] >> (7 - (i & 7))) & 1)
+		uint64_t odd = vl & 1;
+		vl = (vl >> 1) | (vh << 63);
+		vh = (vh >> 1) ^ (odd ? 0xe100000000000000ULL : 0ULL);
+		this->hh[i] = vh;
+		this->hl[i] = vl;
+	}
+	for (int i = 2; i < 16; i <<= 1)
+	{
+		for (int j = 1; j < i; j++)
 		{
-			for (int j = 0; j < 16; j++)
-			{
-				z[j] ^= v[j];
-			}
-		}
-		uint8_t lsb = v[15] & 1;
-		for (int j = 15; j > 0; j--)
-		{
-			v[j] = (uint8_t)((v[j] >> 1) | (v[j - 1] << 7));
-		}
-		v[0] >>= 1;
-		if (lsb)
-		{
-			v[0] ^= 0xe1;
+			this->hh[i + j] = this->hh[i] ^ this->hh[j];
+			this->hl[i + j] = this->hl[i] ^ this->hl[j];
 		}
 	}
-	memcpy(x, z, 16);
 }
 
-static void ghash_update(uint8_t tag[16], const uint8_t h[16],
+static inline void gf128_mul_shoup(const private_sm4_gcm_t *this, uint8_t x[16])
+{
+	uint64_t zh = 0, zl = 0;
+	uint8_t lo, hi, rem;
+
+	for (int i = 15; i >= 0; i--)
+	{
+		lo = x[i] & 0x0f;
+		hi = (x[i] >> 4) & 0x0f;
+
+		if (i != 15)
+		{
+			rem = (uint8_t)(zl & 0x0f);
+			zl = (zl >> 4) | (zh << 60);
+			zh = (zh >> 4) ^ GHASH_LAST4[rem];
+		}
+		zh ^= this->hh[lo];
+		zl ^= this->hl[lo];
+
+		rem = (uint8_t)(zl & 0x0f);
+		zl = (zl >> 4) | (zh << 60);
+		zh = (zh >> 4) ^ GHASH_LAST4[rem];
+		zh ^= this->hh[hi];
+		zl ^= this->hl[hi];
+	}
+	store_be64(x,     zh);
+	store_be64(x + 8, zl);
+}
+
+static void ghash_update(const private_sm4_gcm_t *this, uint8_t tag[16],
 						 const uint8_t *data, size_t len)
 {
 	while (len >= 16)
@@ -279,7 +378,7 @@ static void ghash_update(uint8_t tag[16], const uint8_t h[16],
 		{
 			tag[i] ^= data[i];
 		}
-		gf128_mul(tag, h);
+		gf128_mul_shoup(this, tag);
 		data += 16;
 		len -= 16;
 	}
@@ -289,30 +388,39 @@ static void ghash_update(uint8_t tag[16], const uint8_t h[16],
 		{
 			tag[i] ^= data[i];
 		}
-		gf128_mul(tag, h);
+		gf128_mul_shoup(this, tag);
 	}
 }
 
-static void sm4_gcm_ctr(const uint32_t rk[32], uint8_t j0[16],
+static void sm4_gcm_ctr(const uint32_t rk[32], const uint8_t j0[16],
 						const uint8_t *in, uint8_t *out, size_t len)
 {
 	uint8_t ctr[16], ks[16];
 	uint32_t c = load_be32(j0 + 12);
 	memcpy(ctr, j0, 12);
 
-	while (len > 0)
+	while (len >= 16)
 	{
 		c++;
 		store_be32(ctr + 12, c);
-		sm4_crypt_block(rk, ctr, ks, false);
-		size_t n = len < 16 ? len : 16;
-		for (size_t i = 0; i < n; i++)
+		sm4_crypt_block_enc(rk, ctr, ks);
+		for (int i = 0; i < 16; i++)
 		{
 			out[i] = in[i] ^ ks[i];
 		}
-		in += n;
-		out += n;
-		len -= n;
+		in += 16;
+		out += 16;
+		len -= 16;
+	}
+	if (len > 0)
+	{
+		c++;
+		store_be32(ctr + 12, c);
+		sm4_crypt_block_enc(rk, ctr, ks);
+		for (size_t i = 0; i < len; i++)
+		{
+			out[i] = in[i] ^ ks[i];
+		}
 	}
 }
 
@@ -328,19 +436,17 @@ static void sm4_gcm_compute_tag(private_sm4_gcm_t *this, const uint8_t j0[16],
 	memset(tag, 0, 16);
 	if (assoc.len > 0)
 	{
-		ghash_update(tag, this->h, assoc.ptr, assoc.len);
+		ghash_update(this, tag, assoc.ptr, assoc.len);
 	}
 	if (ct_len > 0)
 	{
-		ghash_update(tag, this->h, ct, ct_len);
+		ghash_update(this, tag, ct, ct_len);
 	}
-	store_be32(len_block + 0,  (uint32_t)(a_bits >> 32));
-	store_be32(len_block + 4,  (uint32_t)(a_bits));
-	store_be32(len_block + 8,  (uint32_t)(c_bits >> 32));
-	store_be32(len_block + 12, (uint32_t)(c_bits));
-	ghash_update(tag, this->h, len_block, 16);
+	store_be64(len_block,     a_bits);
+	store_be64(len_block + 8, c_bits);
+	ghash_update(this, tag, len_block, 16);
 
-	sm4_crypt_block(this->rk, j0, ej0, false);
+	sm4_crypt_block_enc(this->rk, j0, ej0);
 	for (int i = 0; i < 16; i++)
 	{
 		tag[i] ^= ej0[i];
@@ -422,13 +528,16 @@ METHOD(aead_t, gcm_get_key_size, size_t, private_sm4_gcm_t *this) { return 16 + 
 METHOD(aead_t, gcm_set_key, bool, private_sm4_gcm_t *this, chunk_t key)
 {
 	uint8_t zero[16] = {0};
+	uint8_t h[16];
 	if (key.len != 16 + SM4_GCM_SALT_LEN)
 	{
 		return FALSE;
 	}
 	sm4_set_key(this->rk, key.ptr);
 	memcpy(this->salt, key.ptr + 16, SM4_GCM_SALT_LEN);
-	sm4_crypt_block(this->rk, zero, this->h, false);
+	sm4_crypt_block_enc(this->rk, zero, h);
+	ghash_init_table(this, h);
+	memwipe(h, sizeof(h));
 	return TRUE;
 }
 
@@ -436,7 +545,8 @@ METHOD(aead_t, gcm_destroy, void, private_sm4_gcm_t *this)
 {
 	this->iv_gen->destroy(this->iv_gen);
 	memwipe(this->rk, sizeof(this->rk));
-	memwipe(this->h, sizeof(this->h));
+	memwipe(this->hh, sizeof(this->hh));
+	memwipe(this->hl, sizeof(this->hl));
 	memwipe(this->salt, sizeof(this->salt));
 	free(this);
 }
@@ -451,6 +561,7 @@ aead_t *tsse_sm4_gcm_create(encryption_algorithm_t algo, size_t key_size,
 	{
 		return NULL;
 	}
+	pthread_once(&g_sm4_tables_once, sm4_init_tables);
 	INIT(this,
 		.public = {
 			.encrypt = _gcm_encrypt,

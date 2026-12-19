@@ -133,6 +133,11 @@ static job_requeue_t do_load_test(private_load_tester_plugin_t *this)
 				{
 					usleep(ms * 1000);
 				}
+				else if (!s)
+				{
+					/* Avoid 100%-CPU lock thrashing ike_sa_manager when delay=0 */
+					usleep(1000);
+				}
 			}
 		}
 
