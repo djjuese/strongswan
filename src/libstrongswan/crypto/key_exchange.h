@@ -75,6 +75,8 @@ enum key_exchange_method_t {
 	ML_KEM_1024   = 37,
 	/** insecure NULL diffie hellman group for testing, in PRIVATE USE */
 	MODP_NULL     = 1024,
+	/** Chinese GM/T 0003 SM2 256-bit elliptic curve DH, in PRIVATE USE */
+	KE_SM2        = 1031,
 	/** MODP group with custom generator/prime */
 	/** internally used DH group with additional parameters g and p, outside
 	 * of PRIVATE USE (i.e. IKEv2 DH group range) so it can't be negotiated */

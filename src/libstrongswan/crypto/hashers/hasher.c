@@ -28,7 +28,7 @@ ENUM_BEGIN(hash_algorithm_names, HASH_SHA1, HASH_IDENTITY,
 	"HASH_SHA2_384",
 	"HASH_SHA2_512",
 	"HASH_IDENTITY");
-ENUM_NEXT(hash_algorithm_names, HASH_UNKNOWN, HASH_SHA3_512, HASH_IDENTITY,
+ENUM_NEXT(hash_algorithm_names, HASH_UNKNOWN, HASH_SM3, HASH_IDENTITY,
 	"HASH_UNKNOWN",
 	"HASH_MD4",
 	"HASH_MD5",
@@ -36,8 +36,9 @@ ENUM_NEXT(hash_algorithm_names, HASH_UNKNOWN, HASH_SHA3_512, HASH_IDENTITY,
 	"HASH_SHA3_224",
 	"HASH_SHA3_256",
 	"HASH_SHA3_384",
-	"HASH_SHA3_512");
-ENUM_END(hash_algorithm_names, HASH_SHA3_512);
+	"HASH_SHA3_512",
+	"HASH_SM3");
+ENUM_END(hash_algorithm_names, HASH_SM3);
 
 ENUM_BEGIN(hash_algorithm_short_names, HASH_SHA1, HASH_IDENTITY,
 	"sha1",
@@ -45,7 +46,7 @@ ENUM_BEGIN(hash_algorithm_short_names, HASH_SHA1, HASH_IDENTITY,
 	"sha384",
 	"sha512",
 	"identity");
-ENUM_NEXT(hash_algorithm_short_names, HASH_UNKNOWN, HASH_SHA3_512, HASH_IDENTITY,
+ENUM_NEXT(hash_algorithm_short_names, HASH_UNKNOWN, HASH_SM3, HASH_IDENTITY,
 	"unknown",
 	"md4",
 	"md5",
@@ -53,8 +54,9 @@ ENUM_NEXT(hash_algorithm_short_names, HASH_UNKNOWN, HASH_SHA3_512, HASH_IDENTITY
 	"sha3_224",
 	"sha3_256",
 	"sha3_384",
-	"sha3_512");
-ENUM_END(hash_algorithm_short_names, HASH_SHA3_512);
+	"sha3_512",
+	"sm3");
+ENUM_END(hash_algorithm_short_names, HASH_SM3);
 
 ENUM_BEGIN(hash_algorithm_short_names_upper, HASH_SHA1, HASH_IDENTITY,
 	"SHA1",
@@ -62,7 +64,7 @@ ENUM_BEGIN(hash_algorithm_short_names_upper, HASH_SHA1, HASH_IDENTITY,
 	"SHA2_384",
 	"SHA2_512",
 	"IDENTITY");
-ENUM_NEXT(hash_algorithm_short_names_upper, HASH_UNKNOWN, HASH_SHA3_512, HASH_IDENTITY,
+ENUM_NEXT(hash_algorithm_short_names_upper, HASH_UNKNOWN, HASH_SM3, HASH_IDENTITY,
 	"UNKNOWN",
 	"MD4",
 	"MD5",
@@ -70,8 +72,9 @@ ENUM_NEXT(hash_algorithm_short_names_upper, HASH_UNKNOWN, HASH_SHA3_512, HASH_ID
 	"SHA3_224",
 	"SHA3_256",
 	"SHA3_384",
-	"SHA3_512");
-ENUM_END(hash_algorithm_short_names_upper, HASH_SHA3_512);
+	"SHA3_512",
+	"SM3");
+ENUM_END(hash_algorithm_short_names_upper, HASH_SM3);
 
 /*
  * Described in header
@@ -102,6 +105,8 @@ size_t hasher_hash_size(hash_algorithm_t alg)
 			return HASH_SIZE_SHA384;
 		case HASH_SHA3_512:
 			return HASH_SIZE_SHA512;
+		case HASH_SM3:
+			return HASH_SIZE_SM3;
 		case HASH_IDENTITY:
 		case HASH_UNKNOWN:
 			break;
@@ -170,6 +175,8 @@ hash_algorithm_t hasher_algorithm_from_prf(pseudo_random_function_t alg)
 			return HASH_SHA384;
 		case PRF_HMAC_SHA2_512:
 			return HASH_SHA512;
+		case PRF_HMAC_SM3:
+			return HASH_SM3;
 		case PRF_HMAC_TIGER:
 		case PRF_AES128_XCBC:
 		case PRF_AES128_CMAC:
@@ -194,11 +201,13 @@ hash_algorithm_t hasher_algorithm_from_integrity(integrity_algorithm_t alg,
 			case AUTH_HMAC_MD5_96:
 			case AUTH_HMAC_SHA1_96:
 			case AUTH_HMAC_SHA2_256_96:
+			case AUTH_HMAC_SM3_96:
 				*length = 12;
 				break;
 			case AUTH_HMAC_MD5_128:
 			case AUTH_HMAC_SHA1_128:
 			case AUTH_HMAC_SHA2_256_128:
+			case AUTH_HMAC_SM3_128:
 				*length = 16;
 				break;
 			case AUTH_HMAC_SHA1_160:
@@ -235,6 +244,9 @@ hash_algorithm_t hasher_algorithm_from_integrity(integrity_algorithm_t alg,
 		case AUTH_HMAC_SHA2_256_128:
 		case AUTH_HMAC_SHA2_256_256:
 			return HASH_SHA256;
+		case AUTH_HMAC_SM3_96:
+		case AUTH_HMAC_SM3_128:
+			return HASH_SM3;
 		case AUTH_HMAC_SHA2_384_192:
 		case AUTH_HMAC_SHA2_384_384:
 			return HASH_SHA384;

@@ -356,6 +356,13 @@ if MONOLITHIC
 endif
 endif
 
+if USE_TSSE
+  SUBDIRS += plugins/tsse
+if MONOLITHIC
+  libstrongswan_la_LIBADD += plugins/tsse/libstrongswan-tsse.la
+endif
+endif
+
 if USE_RDRAND
   SUBDIRS += plugins/rdrand
 if MONOLITHIC
