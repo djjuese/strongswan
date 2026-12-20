@@ -82,4 +82,9 @@ bool tsse_sm2_verify(const uint8_t pub_x[TSSE_SM2_COORD_LEN],
 void tsse_engine_get_stats(uint64_t *kg, uint64_t *kp,
 						   uint64_t *sign, uint64_t *verify);
 
+bool tsse_engine_sym_enabled(void);
+uint32_t tsse_engine_instance_count(void);
+void *tsse_engine_instance_handle(uint32_t index);
+void tsse_engine_poll_instance(uint32_t index);
+
 #endif /* TSSE_ENGINE_H_ */

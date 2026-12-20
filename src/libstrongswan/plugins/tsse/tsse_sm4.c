@@ -5,6 +5,8 @@
  */
 
 #include "tsse_sm4.h"
+#include "tsse_engine.h"
+#include "tsse_sym.h"
 
 #include <crypto/iv/iv_gen_seq.h>
 #include <pthread.h>
@@ -176,6 +178,7 @@ static inline void sm4_crypt_block_dec(const uint32_t rk[32], const uint8_t in[1
 typedef struct {
 	crypter_t public;
 	uint32_t rk[32];
+	uint8_t key[16];
 } private_sm4_cbc_t;
 
 METHOD(crypter_t, cbc_encrypt, bool,
@@ -196,6 +199,11 @@ METHOD(crypter_t, cbc_encrypt, bool,
 	else
 	{
 		out = data.ptr;
+	}
+	if (tsse_engine_sym_enabled() &&
+		tsse_hw_sm4_cbc(true, this->key, iv.ptr, data.ptr, out, data.len))
+	{
+		return TRUE;
 	}
 	memcpy(prev, iv.ptr, 16);
 	for (size_t off = 0; off < data.len; off += 16)
@@ -229,6 +237,11 @@ METHOD(crypter_t, cbc_decrypt, bool,
 	{
 		out = data.ptr;
 	}
+	if (tsse_engine_sym_enabled() &&
+		tsse_hw_sm4_cbc(false, this->key, iv.ptr, data.ptr, out, data.len))
+	{
+		return TRUE;
+	}
 	memcpy(prev, iv.ptr, 16);
 	for (size_t off = 0; off < data.len; off += 16)
 	{
@@ -254,12 +267,14 @@ METHOD(crypter_t, cbc_set_key, bool, private_sm4_cbc_t *this, chunk_t key)
 		return FALSE;
 	}
 	sm4_set_key(this->rk, key.ptr);
+	memcpy(this->key, key.ptr, 16);
 	return TRUE;
 }
 
 METHOD(crypter_t, cbc_destroy, void, private_sm4_cbc_t *this)
 {
 	memwipe(this->rk, sizeof(this->rk));
+	memwipe(this->key, sizeof(this->key));
 	free(this);
 }
 
@@ -308,6 +323,7 @@ typedef struct {
 	uint32_t rk[32];
 	uint64_t hh[16]; /* 4-bit Shoup table high 64 bits */
 	uint64_t hl[16]; /* 4-bit Shoup table low 64 bits */
+	uint8_t key[16];
 	uint8_t salt[SM4_GCM_SALT_LEN];
 	iv_gen_t *iv_gen;
 } private_sm4_gcm_t;
@@ -478,6 +494,18 @@ METHOD(aead_t, gcm_encrypt, bool,
 		out = plain.ptr;
 	}
 
+	if (tsse_engine_sym_enabled())
+	{
+		uint8_t niv[12];
+		memcpy(niv, this->salt, SM4_GCM_SALT_LEN);
+		memcpy(niv + SM4_GCM_SALT_LEN, iv.ptr, SM4_GCM_IV_LEN);
+		if (tsse_hw_sm4_gcm(true, this->key, niv, assoc.ptr, assoc.len,
+							plain.ptr, plain.len, out, out + plain.len))
+		{
+			return TRUE;
+		}
+	}
+
 	sm4_gcm_ctr(this->rk, j0, plain.ptr, out, plain.len);
 	sm4_gcm_compute_tag(this, j0, assoc, out, plain.len, out + plain.len);
 	return TRUE;
@@ -499,6 +527,32 @@ METHOD(aead_t, gcm_decrypt, bool,
 	memcpy(j0, this->salt, SM4_GCM_SALT_LEN);
 	memcpy(j0 + SM4_GCM_SALT_LEN, iv.ptr, SM4_GCM_IV_LEN);
 	store_be32(j0 + 12, 1);
+
+	if (tsse_engine_sym_enabled())
+	{
+		uint8_t niv[12], tag[16];
+		memcpy(niv, this->salt, SM4_GCM_SALT_LEN);
+		memcpy(niv + SM4_GCM_SALT_LEN, iv.ptr, SM4_GCM_IV_LEN);
+		memcpy(tag, encrypted.ptr + ct_len, SM4_GCM_ICV_LEN);
+		if (plain)
+		{
+			*plain = chunk_alloc(ct_len);
+			out = plain->ptr;
+		}
+		else
+		{
+			out = encrypted.ptr;
+		}
+		if (tsse_hw_sm4_gcm(false, this->key, niv, assoc.ptr, assoc.len,
+							encrypted.ptr, ct_len, out, tag))
+		{
+			return TRUE;
+		}
+		if (plain)
+		{
+			chunk_free(plain);
+		}
+	}
 
 	sm4_gcm_compute_tag(this, j0, assoc, encrypted.ptr, ct_len, expected);
 	if (!memeq_const(expected, encrypted.ptr + ct_len, SM4_GCM_ICV_LEN))
@@ -534,6 +588,7 @@ METHOD(aead_t, gcm_set_key, bool, private_sm4_gcm_t *this, chunk_t key)
 		return FALSE;
 	}
 	sm4_set_key(this->rk, key.ptr);
+	memcpy(this->key, key.ptr, 16);
 	memcpy(this->salt, key.ptr + 16, SM4_GCM_SALT_LEN);
 	sm4_crypt_block_enc(this->rk, zero, h);
 	ghash_init_table(this, h);
@@ -547,6 +602,7 @@ METHOD(aead_t, gcm_destroy, void, private_sm4_gcm_t *this)
 	memwipe(this->rk, sizeof(this->rk));
 	memwipe(this->hh, sizeof(this->hh));
 	memwipe(this->hl, sizeof(this->hl));
+	memwipe(this->key, sizeof(this->key));
 	memwipe(this->salt, sizeof(this->salt));
 	free(this);
 }

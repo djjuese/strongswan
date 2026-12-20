@@ -1386,3 +1386,31 @@ void tsse_engine_get_stats(uint64_t *kg, uint64_t *kp,
 	if (sign)   *sign   = atomic_load_explicit(&g_tsse.cnt_sign, memory_order_relaxed);
 	if (verify) *verify = atomic_load_explicit(&g_tsse.cnt_verify, memory_order_relaxed);
 }
+
+bool tsse_engine_sym_enabled(void)
+{
+	return g_tsse.initialized && g_tsse.hw_active && g_tsse.cfg.use_hw_sym &&
+		   g_tsse.num_inst > 0;
+}
+
+uint32_t tsse_engine_instance_count(void)
+{
+	return g_tsse.num_inst;
+}
+
+void *tsse_engine_instance_handle(uint32_t index)
+{
+	if (index >= g_tsse.num_inst)
+	{
+		return NULL;
+	}
+	return g_tsse.inst[index].handle;
+}
+
+void tsse_engine_poll_instance(uint32_t index)
+{
+	if (index < g_tsse.num_inst)
+	{
+		poll_if_caller(&g_tsse.inst[index]);
+	}
+}

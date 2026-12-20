@@ -4,7 +4,10 @@
  */
 
 #include "tsse_sm3.h"
+#include "tsse_engine.h"
+#include "tsse_sym.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct private_tsse_sm3_t private_tsse_sm3_t;
@@ -15,6 +18,9 @@ struct private_tsse_sm3_t {
 	uint64_t count;
 	uint8_t buf[64];
 	size_t buf_len;
+	uint8_t *hw_msg;
+	size_t hw_len;
+	size_t hw_cap;
 };
 
 static inline uint32_t rotl32(uint32_t x, unsigned int n)
@@ -103,6 +109,41 @@ static void sm3_compress(uint32_t state[8], const uint8_t block[64])
 	state[4] ^= e; state[5] ^= f; state[6] ^= g; state[7] ^= h;
 }
 
+static void sm3_hw_reset(private_tsse_sm3_t *this)
+{
+	this->hw_len = 0;
+}
+
+static bool sm3_hw_append(private_tsse_sm3_t *this, const uint8_t *data, size_t len)
+{
+	size_t need;
+
+	if (!tsse_engine_sym_enabled() || !len)
+	{
+		return true;
+	}
+	need = this->hw_len + len;
+	if (need > this->hw_cap)
+	{
+		size_t cap = this->hw_cap ? this->hw_cap : 256;
+		uint8_t *next;
+		while (cap < need)
+		{
+			cap *= 2;
+		}
+		next = realloc(this->hw_msg, cap);
+		if (!next)
+		{
+			return false;
+		}
+		this->hw_msg = next;
+		this->hw_cap = cap;
+	}
+	memcpy(this->hw_msg + this->hw_len, data, len);
+	this->hw_len += len;
+	return true;
+}
+
 static void sm3_init_ctx(private_tsse_sm3_t *this)
 {
 	this->state[0] = 0x7380166fU;
@@ -115,10 +156,12 @@ static void sm3_init_ctx(private_tsse_sm3_t *this)
 	this->state[7] = 0xb0fb0e4eU;
 	this->count = 0;
 	this->buf_len = 0;
+	sm3_hw_reset(this);
 }
 
 static void sm3_update(private_tsse_sm3_t *this, const uint8_t *data, size_t len)
 {
+	sm3_hw_append(this, data, len);
 	this->count += len;
 	if (this->buf_len > 0)
 	{
@@ -150,7 +193,16 @@ static void sm3_update(private_tsse_sm3_t *this, const uint8_t *data, size_t len
 
 static void sm3_final(private_tsse_sm3_t *this, uint8_t out[HASH_SIZE_SM3])
 {
-	uint64_t bit_len = this->count * 8;
+	uint64_t bit_len;
+
+	if (tsse_engine_sym_enabled() && this->hw_len > 0 &&
+		tsse_hw_sm3(this->hw_msg, this->hw_len, out))
+	{
+		sm3_init_ctx(this);
+		return;
+	}
+
+	bit_len = this->count * 8;
 	this->buf[this->buf_len++] = 0x80;
 	if (this->buf_len > 56)
 	{
@@ -211,6 +263,7 @@ METHOD(hasher_t, allocate_hash, bool,
 METHOD(hasher_t, destroy, void,
 	private_tsse_sm3_t *this)
 {
+	free(this->hw_msg);
 	memwipe(this, sizeof(*this));
 	free(this);
 }

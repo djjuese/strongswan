@@ -17,6 +17,7 @@ libstrongswan_tsse_la_SOURCES = \
 	tsse_sm2_dh.h tsse_sm2_dh.c \
 	tsse_sm3.h tsse_sm3.c \
 	tsse_sm4.h tsse_sm4.c \
+	tsse_sym.h tsse_sym.c \
 	tsse_plugin.h tsse_plugin.c
 
 libstrongswan_tsse_la_LDFLAGS = -module -avoid-version -L/usr/local/lib -Wl,-rpath,/usr/local/lib

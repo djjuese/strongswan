@@ -12,6 +12,7 @@
 #include "tsse_sm2_dh.h"
 #include "tsse_sm3.h"
 #include "tsse_sm4.h"
+#include "tsse_sym.h"
 
 #include <library.h>
 #include <utils/debug.h>
@@ -82,6 +83,15 @@ METHOD(plugin_t, get_features, int,
 METHOD(plugin_t, destroy, void,
 	private_tsse_plugin_t *this)
 {
+	uint64_t sm3 = 0, sm4 = 0, fallback = 0;
+
+	tsse_hw_sym_get_stats(&sm3, &sm4, &fallback);
+	if (sm3 || sm4 || fallback)
+	{
+		DBG1(DBG_LIB, "tsse: hw_sym sm3=%llu sm4=%llu fallback=%llu",
+			 (unsigned long long)sm3, (unsigned long long)sm4,
+			 (unsigned long long)fallback);
+	}
 	tsse_engine_deinit();
 	free(this);
 }
