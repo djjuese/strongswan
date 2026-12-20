@@ -135,6 +135,62 @@ static const uint64_t sha512_K[80] = {
 #define lSig0(x)    ((S(7,(x))) ^ (S(18,(x))) ^ (R(3,(x))))
 #define lSig1(x)    ((S(17,(x))) ^ (S(19,(x))) ^ (R(10,(x))))
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#ifdef bit_SHA
+#include <immintrin.h>
+
+static bool have_sha_ni;
+
+__attribute__((constructor))
+static void detect_sha_ni(void)
+{
+	unsigned int a, b, c, d;
+	have_sha_ni = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_SSSE3) &&
+				  __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_SHA);
+}
+
+/* SHA224 and SHA256 share this compression function. SHA256RNDS2
+ * expects ABEF and CDGH in descending lane order. */
+__attribute__((target("sha,ssse3")))
+static void sha256_transform_ni(private_sha256_hasher_t *ctx,
+								const unsigned char *data)
+{
+	const __m128i swap = _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+	uint32_t *h = ctx->sha_H;
+	__m128i abef = _mm_set_epi32(h[0], h[1], h[4], h[5]);
+	__m128i cdgh = _mm_set_epi32(h[2], h[3], h[6], h[7]);
+	__m128i init0 = abef, init1 = cdgh, w[4];
+
+	for (int i = 0; i < 16; i++)
+	{
+		int j = i & 3;
+		if (i < 4)
+		{
+			w[j] = _mm_shuffle_epi8(_mm_loadu_si128(
+						(const __m128i*)(data + 16*i)), swap);
+		}
+		else
+		{
+			__m128i tmp = _mm_sha256msg1_epu32(w[j], w[(j+1)&3]);
+			tmp = _mm_add_epi32(tmp, _mm_alignr_epi8(w[(j+3)&3], w[(j+2)&3], 4));
+			w[j] = _mm_sha256msg2_epu32(tmp, w[(j+3)&3]);
+		}
+		__m128i wk = _mm_add_epi32(w[j], _mm_loadu_si128(
+									(const __m128i*)(sha256_K + 4*i)));
+		cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+		abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_srli_si128(wk, 8));
+	}
+	abef = _mm_shuffle_epi32(_mm_add_epi32(init0, abef), 0x1b);
+	cdgh = _mm_shuffle_epi32(_mm_add_epi32(init1, cdgh), 0x1b);
+	_mm_storeu_si128((__m128i*)h, _mm_unpacklo_epi64(abef, cdgh));
+	_mm_storeu_si128((__m128i*)(h+4), _mm_unpackhi_epi64(abef, cdgh));
+	ctx->sha_blocks++;
+}
+#define SHA2_HAVE_NI 1
+#endif
+#endif
+
 /**
  * Single block SHA256 transformation
  */
@@ -145,6 +201,13 @@ static void sha256_transform(private_sha256_hasher_t *ctx,
 	uint32_t       a, b, c, d, e, f, g, h;
 	uint32_t       T1, T2, W[64], Wm2, Wm15;
 
+#ifdef SHA2_HAVE_NI
+	if (have_sha_ni)
+	{
+		sha256_transform_ni(ctx, datap);
+		return;
+	}
+#endif
 	/* read the data, big endian byte order */
 	j = 0;
 	do {
@@ -212,9 +275,12 @@ static void sha256_write(private_sha256_hasher_t *ctx,
 			}
 			if(!length) return;
 		}
-		ctx->sha_out[ctx->sha_bufCnt] = *datap++;
-		length--;
-		if(++ctx->sha_bufCnt == sizeof(ctx->sha_out))
+		int take = min(length, (int)sizeof(ctx->sha_out) - ctx->sha_bufCnt);
+		memcpy(ctx->sha_out + ctx->sha_bufCnt, datap, take);
+		datap += take;
+		length -= take;
+		ctx->sha_bufCnt += take;
+		if(ctx->sha_bufCnt == sizeof(ctx->sha_out))
 		{
 			sha256_transform(ctx, &ctx->sha_out[0]);
 			ctx->sha_bufCnt = 0;
@@ -230,18 +296,11 @@ static void sha256_final(private_sha256_hasher_t *ctx, u_char *buf, size_t len)
 	register int    j;
 	uint64_t       bitLength;
 	uint32_t       i;
-	unsigned char   padByte, *datap;
+	static const unsigned char padding[64] = { 0x80 };
+	unsigned char *datap;
 
 	bitLength = (ctx->sha_blocks << 9) | (ctx->sha_bufCnt << 3);
-	padByte = 0x80;
-	sha256_write(ctx, &padByte, 1);
-
-	/* pad extra space with zeroes */
-	padByte = 0;
-	while(ctx->sha_bufCnt != 56)
-	{
-		sha256_write(ctx, &padByte, 1);
-	}
+	sha256_write(ctx, padding, 1 + ((119 - ctx->sha_bufCnt) & 63));
 
 	/* write bit length, big endian byte order */
 	ctx->sha_out[56] = bitLength >> 56;

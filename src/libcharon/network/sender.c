@@ -79,11 +79,23 @@ struct private_sender_t {
 	 * Delay response messages?
 	 */
 	bool send_delay_response;
+
+	/**
+	 * Send packets directly on caller thread (bypassing single sender thread)
+	 * when send_delay == 0 for multi-core UDP TX scaling.
+	 */
+	bool direct_send;
 };
 
 METHOD(sender_t, send_no_marker, void,
 	private_sender_t *this, packet_t *packet)
 {
+	if (this->direct_send && !this->send_delay)
+	{
+		charon->socket->send(charon->socket, packet);
+		packet->destroy(packet);
+		return;
+	}
 	this->mutex->lock(this->mutex);
 	this->list->insert_last(this->list, packet);
 	this->got->signal(this->got);
@@ -212,6 +224,8 @@ sender_t * sender_create()
 									"%s.send_delay_request", TRUE, lib->ns),
 		.send_delay_response = lib->settings->get_bool(lib->settings,
 									"%s.send_delay_response", TRUE, lib->ns),
+		.direct_send = lib->settings->get_bool(lib->settings,
+									"%s.sender_direct_send", FALSE, lib->ns),
 	);
 
 	lib->processor->queue_job(lib->processor,

@@ -59,6 +59,12 @@
  */
 static FILE *pidfile = NULL;
 
+static const char *get_pidfile_path(void)
+{
+	const char *env = getenv("CHARON_PIDFILE");
+	return (env && env[0]) ? env : PID_FILE;
+}
+
 /**
  * hook in library for debugging messages
  */
@@ -188,10 +194,12 @@ static bool check_pidfile()
 	struct stat stb;
 	int fd, flags = 0;
 
+	const char *pid_path = get_pidfile_path();
+
 #ifndef WIN32
 	flags |= O_NOFOLLOW;
 #endif
-	fd = open(PID_FILE, O_RDONLY | flags);
+	fd = open(pid_path, O_RDONLY | flags);
 	if (fd != -1)
 	{
 		if (fstat(fd, &stb) == 0 && S_ISREG(stb.st_mode))
@@ -217,7 +225,7 @@ static bool check_pidfile()
 			}
 			if (pid && pid != getpid() && kill(pid, 0) == 0)
 			{
-				DBG1(DBG_DMN, "charon already running ('"PID_FILE"' exists)");
+				DBG1(DBG_DMN, "charon already running ('%s' exists)", pid_path);
 				return TRUE;
 			}
 		}
@@ -229,21 +237,21 @@ static bool check_pidfile()
 
 	if (fd != -1 || errno != ENOENT)
 	{
-		DBG1(DBG_DMN, "removing pidfile '"PID_FILE"', process not running");
-		unlink(PID_FILE);
+		DBG1(DBG_DMN, "removing pidfile '%s', process not running", pid_path);
+		unlink(pid_path);
 	}
 
 	/* create new pidfile securely without following symlinks */
-	fd = open(PID_FILE, O_CREAT | O_EXCL | O_WRONLY, 0644);
+	fd = open(pid_path, O_CREAT | O_EXCL | O_WRONLY, 0644);
 	if (fd == -1)
 	{
-		DBG1(DBG_DMN, "unable to create pidfile '"PID_FILE"'");
+		DBG1(DBG_DMN, "unable to create pidfile '%s'", pid_path);
 		return TRUE;
 	}
 	if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
 	{
-		DBG1(DBG_LIB, "setting FD_CLOEXEC for '"PID_FILE"' failed: %s",
-			 strerror(errno));
+		DBG1(DBG_LIB, "setting FD_CLOEXEC for '%s' failed: %s",
+			 pid_path, strerror(errno));
 	}
 	/* Only change owner of the pidfile if we have CAP_CHOWN. Otherwise,
 	 * attempt to change group of pidfile to group under which charon
@@ -266,10 +274,10 @@ static bool check_pidfile()
 	pidfile = fdopen(fd, "w");
 	if (!pidfile)
 	{
-		DBG1(DBG_DMN, "unable to open pidfile '"PID_FILE"': %s",
-			 strerror(errno));
+		DBG1(DBG_DMN, "unable to open pidfile '%s': %s",
+			 pid_path, strerror(errno));
 		close(fd);
-		unlink(PID_FILE);
+		unlink(pid_path);
 		return TRUE;
 	}
 	fprintf(pidfile, "%d\n", getpid());
@@ -290,7 +298,7 @@ static void unlink_pidfile()
 	{
 		ignore_result(ftruncate(fileno(pidfile), 0));
 		fclose(pidfile);
-		unlink(PID_FILE);
+		unlink(get_pidfile_path());
 	}
 }
 

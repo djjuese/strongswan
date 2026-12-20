@@ -47,6 +47,10 @@ struct private_load_tester_config_t {
 	 */
 	bool vips;
 
+	/* Assign a distinct host from initiator_tsi to each new connection. */
+	bool unique_tsi;
+	uint32_t tsi_first, tsi_last;
+
 	/**
 	 * Initiator address
 	 */
@@ -804,6 +808,22 @@ static peer_cfg_t* generate_config(private_load_tester_config_t *this, u_int num
 		{
 			add_ts(this, NULL, child_cfg, TRUE, TRUE);
 		}
+		else if (this->unique_tsi)
+		{
+			uint32_t addr;
+			chunk_t host = chunk_from_thing(addr);
+			if (num > this->tsi_last - this->tsi_first)
+			{
+				DBG1(DBG_CFG, "load-tester: unique_tsi range exhausted");
+				child_cfg->destroy(child_cfg);
+				peer_cfg->destroy(peer_cfg);
+				return NULL;
+			}
+			addr = htonl(this->tsi_first + num);
+			child_cfg->add_traffic_selector(child_cfg, TRUE,
+				traffic_selector_create_from_bytes(0, TS_IPV4_ADDR_RANGE,
+												   host, 0, host, 65535));
+		}
 		else
 		{
 			add_ts(this, this->initiator_tsi, child_cfg, TRUE, TRUE);
@@ -1002,6 +1022,23 @@ load_tester_config_t *load_tester_config_create()
 				"%s.plugins.load-tester.mode", NULL, lib->ns);
 	this->initiator_tsi = lib->settings->get_str(lib->settings,
 				"%s.plugins.load-tester.initiator_tsi", NULL, lib->ns);
+	this->unique_tsi = lib->settings->get_bool(lib->settings,
+				"%s.plugins.load-tester.unique_tsi", FALSE, lib->ns);
+	if (this->unique_tsi)
+	{
+		traffic_selector_t *range = this->initiator_tsi ?
+			traffic_selector_create_from_cidr(this->initiator_tsi, 0, 0, 65535) : NULL;
+		if (range && range->get_type(range) == TS_IPV4_ADDR_RANGE)
+		{
+			this->tsi_first = untoh32(range->get_from_address(range).ptr);
+			this->tsi_last = untoh32(range->get_to_address(range).ptr);
+		}
+		else
+		{
+			DBG1(DBG_CFG, "load-tester: unique_tsi requires one IPv4 CIDR");
+		}
+		DESTROY_IF(range);
+	}
 	this->responder_tsi =lib->settings->get_str(lib->settings,
 				"%s.plugins.load-tester.responder_tsi",
 				this->initiator_tsi, lib->ns);

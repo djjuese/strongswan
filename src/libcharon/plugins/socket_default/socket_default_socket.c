@@ -41,9 +41,11 @@
 #include <netinet/ip.h>
 #include <netinet/udp.h>
 #include <net/if.h>
+#include <arpa/inet.h>
 
 #include <daemon.h>
 #include <threading/thread.h>
+#include <threading/rwlock.h>
 
 /* these are not defined on some platforms */
 #ifndef SOL_IP
@@ -151,6 +153,21 @@ struct private_socket_default_socket_t {
 	 * A counter to implement round-robin selection of read sockets
 	 */
 	u_int rr_counter;
+
+	/**
+	 * Optional recvmmsg() batching queue for high-CPS IKEv2 RX
+	 */
+	rwlock_t *tx_lock;
+	int rx_batch;
+	int rx_reset;
+	int rx_q_head;
+	int rx_q_count;
+	packet_t **rx_q;
+	char *rx_bufs;
+	struct mmsghdr *rx_mmsgs;
+	struct iovec *rx_iovs;
+	char *rx_ancils;
+	struct sockaddr_storage *rx_srcs;
 };
 
 /**
@@ -248,6 +265,15 @@ METHOD(socket_t, receiver, status_t,
 	int i, rr, index, bytes_read = 0, selected = -1;
 	bool oldstate;
 	uint16_t port = 0;
+
+	/* Fast path: drain queued packet from previous recvmmsg() batch */
+	if (this->rx_q_count > 0)
+	{
+		*packet = this->rx_q[this->rx_q_head++];
+		this->rx_q_count--;
+		return SUCCESS;
+	}
+
 	struct pollfd pfd[] = {
 		{ .fd = this->ipv4,			.events = POLLIN },
 		{ .fd = this->ipv4_natt,	.events = POLLIN },
@@ -283,6 +309,87 @@ METHOD(socket_t, receiver, status_t,
 	}
 	if (selected != -1)
 	{
+#ifdef __linux__
+		if (this->rx_batch > 1 && this->rx_mmsgs)
+		{
+			int n, b;
+			for (b = 0; b < this->rx_reset; b++)
+			{
+				struct msghdr *m = &this->rx_mmsgs[b].msg_hdr;
+				this->rx_iovs[b].iov_base = this->rx_bufs + (size_t)b * this->max_packet;
+				this->rx_iovs[b].iov_len = this->max_packet;
+				m->msg_name = &this->rx_srcs[b];
+				m->msg_namelen = sizeof(struct sockaddr_storage);
+				m->msg_iov = &this->rx_iovs[b];
+				m->msg_iovlen = 1;
+				m->msg_control = this->rx_ancils + (size_t)b * 64;
+				m->msg_controllen = 64;
+				m->msg_flags = 0;
+			}
+			n = recvmmsg(selected, this->rx_mmsgs, this->rx_batch, MSG_DONTWAIT, NULL);
+			this->rx_reset = n > 0 ? n : 0;
+			if (n < 0)
+			{
+				if (errno == EAGAIN || errno == EWOULDBLOCK)
+				{
+					return FAILED;
+				}
+				DBG1(DBG_NET, "error reading socket (recvmmsg): %s", strerror(errno));
+				return FAILED;
+			}
+			this->rx_q_head = 0;
+			this->rx_q_count = 0;
+			for (b = 0; b < n; b++)
+			{
+				struct msghdr *m = &this->rx_mmsgs[b].msg_hdr;
+				struct cmsghdr *cmsgptr;
+				host_t *b_dst = NULL, *b_src = NULL;
+				if (m->msg_flags & (MSG_TRUNC | MSG_CTRUNC))
+				{
+					continue;
+				}
+				for (cmsgptr = CMSG_FIRSTHDR(m); cmsgptr != NULL;
+					 cmsgptr = CMSG_NXTHDR(m, cmsgptr))
+				{
+					if (cmsgptr->cmsg_len == 0)
+					{
+						break;
+					}
+					if (cmsgptr->cmsg_level == SOL_IP)
+					{
+						b_dst = get_dst_v4(cmsgptr, port);
+					}
+					else if (cmsgptr->cmsg_level == SOL_IPV6)
+					{
+						b_dst = get_dst_v6(cmsgptr, port);
+					}
+					if (b_dst)
+					{
+						break;
+					}
+				}
+				if (!b_dst)
+				{
+					continue;
+				}
+				b_src = host_create_from_sockaddr((sockaddr_t*)&this->rx_srcs[b]);
+				pkt = packet_create();
+				pkt->set_source(pkt, b_src);
+				pkt->set_destination(pkt, b_dst);
+				data = chunk_create(this->rx_bufs + (size_t)b * this->max_packet,
+									this->rx_mmsgs[b].msg_len);
+				pkt->set_data(pkt, chunk_clone(data));
+				this->rx_q[this->rx_q_count++] = pkt;
+			}
+			if (this->rx_q_count == 0)
+			{
+				return FAILED;
+			}
+			*packet = this->rx_q[this->rx_q_head++];
+			this->rx_q_count--;
+			return SUCCESS;
+		}
+#endif
 		struct msghdr msg;
 		struct cmsghdr *cmsgptr;
 		struct iovec iov;
@@ -553,9 +660,14 @@ METHOD(socket_t, sender, status_t,
 		return FAILED;
 	}
 
-	/* setting DSCP values per-packet in a cmsg seems not to be supported
-	 * on Linux. We instead setsockopt() before sending it, this should be
-	 * safe as only a single thread calls send(). */
+	/* Direct senders may share a socket. Hold the DSCP setting stable
+	 * until sendmsg returns, allowing equal-DSCP packets in parallel. */
+	this->tx_lock->read_lock(this->tx_lock);
+	if (*dscp != packet->get_dscp(packet))
+	{
+		this->tx_lock->unlock(this->tx_lock);
+		this->tx_lock->write_lock(this->tx_lock);
+	}
 	if (*dscp != packet->get_dscp(packet))
 	{
 		if (family == AF_INET)
@@ -619,6 +731,7 @@ METHOD(socket_t, sender, status_t,
 		bytes_sent = send_msg_generic(skt, &msg);
 	}
 
+	this->tx_lock->unlock(this->tx_lock);
 	if (bytes_sent != data.len)
 	{
 		DBG1(DBG_NET, "error writing to socket: %s", strerror(errno));
@@ -671,7 +784,19 @@ static int open_socket(private_socket_default_socket_t *this,
 	switch (family)
 	{
 		case AF_INET:
-			addr.sin.sin_addr.s_addr = htonl(INADDR_ANY);
+		{
+			char *bind_addr = lib->settings->get_str(lib->settings,
+								"%s.plugins.socket-default.bind_addr", NULL, lib->ns);
+			if (bind_addr && bind_addr[0] &&
+				inet_pton(AF_INET, bind_addr, &addr.sin.sin_addr) == 1)
+			{
+				DBG1(DBG_NET, "socket-default: binding IPv4 UDP port %u to %s",
+					 *port, bind_addr);
+			}
+			else
+			{
+				addr.sin.sin_addr.s_addr = htonl(INADDR_ANY);
+			}
 			addr.sin.sin_port = htons(*port);
 			addrlen = sizeof(addr.sin);
 			sol = SOL_IP;
@@ -681,6 +806,7 @@ static int open_socket(private_socket_default_socket_t *this,
 			pktinfo = IP_RECVDSTADDR;
 #endif
 			break;
+		}
 		case AF_INET6:
 			memcpy(&addr.sin6.sin6_addr, &in6addr_any, sizeof(in6addr_any));
 			addr.sin6.sin6_port = htons(*port);
@@ -847,6 +973,19 @@ METHOD(socket_t, destroy, void,
 	{
 		close(this->ipv6_natt);
 	}
+	while (this->rx_q_count > 0)
+	{
+		packet_t *pkt = this->rx_q[this->rx_q_head++];
+		pkt->destroy(pkt);
+		this->rx_q_count--;
+	}
+	this->tx_lock->destroy(this->tx_lock);
+	free(this->rx_q);
+	free(this->rx_bufs);
+	free(this->rx_mmsgs);
+	free(this->rx_iovs);
+	free(this->rx_ancils);
+	free(this->rx_srcs);
 	free(this);
 }
 
@@ -879,8 +1018,34 @@ socket_default_socket_t *socket_default_socket_create()
 		.set_sourceif = lib->settings->get_bool(lib->settings,
 							"%s.plugins.socket-default.set_sourceif", FALSE,
 							lib->ns),
+		.tx_lock = rwlock_create(RWLOCK_TYPE_DEFAULT),
+		.rx_batch = lib->settings->get_int(lib->settings,
+							"%s.plugins.socket-default.rx_batch", 1,
+							lib->ns),
 	);
 
+#ifdef __linux__
+	if (this->rx_batch > 64)
+	{
+		this->rx_batch = 64;
+	}
+	if (this->rx_batch > 1)
+	{
+		this->rx_reset = this->rx_batch;
+		this->rx_q = calloc(this->rx_batch, sizeof(packet_t*));
+		this->rx_bufs = malloc((size_t)this->rx_batch * this->max_packet);
+		this->rx_mmsgs = calloc(this->rx_batch, sizeof(struct mmsghdr));
+		this->rx_iovs = calloc(this->rx_batch, sizeof(struct iovec));
+		this->rx_ancils = malloc((size_t)this->rx_batch * 64);
+		this->rx_srcs = calloc(this->rx_batch, sizeof(struct sockaddr_storage));
+		if (!this->rx_q || !this->rx_bufs || !this->rx_mmsgs ||
+			!this->rx_iovs || !this->rx_ancils || !this->rx_srcs)
+		{
+			this->rx_batch = 1;
+		}
+	}
+
+#endif
 	if (this->port && this->port == this->natt)
 	{
 		DBG1(DBG_NET, "IKE ports can't be equal, will allocate NAT-T "

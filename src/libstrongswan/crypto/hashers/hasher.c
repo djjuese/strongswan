@@ -274,6 +274,15 @@ integrity_algorithm_t hasher_algorithm_to_integrity(hash_algorithm_t alg,
 {
 	switch (alg)
 	{
+		case HASH_SM3:
+			switch (length)
+			{
+				case 12:
+					return AUTH_HMAC_SM3_96;
+				case 16:
+					return AUTH_HMAC_SM3_128;
+			}
+			break;
 		case HASH_MD5:
 			switch (length)
 			{
@@ -349,6 +358,7 @@ bool hasher_algorithm_for_ikev2(hash_algorithm_t alg)
 		case HASH_SHA384:
 		case HASH_SHA512:
 			return TRUE;
+		case HASH_SM3:
 		case HASH_UNKNOWN:
 		case HASH_MD4:
 		case HASH_MD5:

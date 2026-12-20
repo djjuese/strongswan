@@ -47,7 +47,8 @@ static void tsse_hw_self_test(void)
 	bool ok_kg = tsse_sm2_gen_pub(d, px, py);
 	bool ok_sg = ok_kg && tsse_sm2_sign(d, k, e, r, s);
 	bool ok_vf = ok_sg && tsse_sm2_verify(px, py, e, r, s);
-	DBG1(DBG_LIB, "tsse: M88STAR5 HW SM2 self-test kg=%s sign=%s verify=%s",
+	DBG1(DBG_LIB, "tsse: SM2 (%s) self-test kg=%s sign=%s verify=%s",
+		 tsse_engine_hw_active() ? "M88STAR5-HW" : "CPU-SW",
 		 ok_kg ? "PASS" : "FAIL", ok_sg ? "PASS" : "FAIL", ok_vf ? "PASS" : "FAIL");
 }
 

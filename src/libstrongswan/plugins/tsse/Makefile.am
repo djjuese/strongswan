@@ -13,6 +13,7 @@ endif
 
 libstrongswan_tsse_la_SOURCES = \
 	tsse_engine.h tsse_engine.c \
+	tsse_sm2_sw.h tsse_sm2_sw.c \
 	tsse_sm2_dh.h tsse_sm2_dh.c \
 	tsse_sm3.h tsse_sm3.c \
 	tsse_sm4.h tsse_sm4.c \

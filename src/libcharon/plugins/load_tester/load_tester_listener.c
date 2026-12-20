@@ -40,17 +40,19 @@ struct private_load_tester_listener_t {
 	/**
 	 * Number of established SAs
 	 */
-	u_int established;
+	refcount_t established;
 
 	/**
 	 * Number of terminated SAs
 	 */
-	u_int terminated;
+	refcount_t terminated;
 
 	/**
 	 * Shutdown the daemon if we have established this SA count
 	 */
 	u_int shutdown_on;
+	u_int report_after;
+	u_int children;
 
 	/**
 	 * Configuration backend
@@ -65,7 +67,7 @@ METHOD(listener_t, ike_updown, bool,
 	{
 		ike_sa_id_t *id = ike_sa->get_id(ike_sa);
 
-		this->established++;
+		u_int count = ref_get(&this->established);
 
 		if (this->delete_after_established)
 		{
@@ -75,7 +77,7 @@ METHOD(listener_t, ike_updown, bool,
 
 		if (id->is_initiator(id))
 		{
-			if (this->shutdown_on == this->established)
+			if (this->shutdown_on == count)
 			{
 				DBG1(DBG_CFG, "load-test complete, raising SIGTERM");
 				kill(0, SIGTERM);
@@ -84,7 +86,26 @@ METHOD(listener_t, ike_updown, bool,
 	}
 	else
 	{
-		this->terminated++;
+		ref_get(&this->terminated);
+	}
+	return TRUE;
+}
+
+/* Listener callbacks are serialized by the bus. */
+METHOD(listener_t, child_updown, bool,
+	private_load_tester_listener_t *this, ike_sa_t *ike_sa,
+	child_sa_t *child_sa, bool up)
+{
+	if (this->report_after)
+	{
+		if (up && ++this->children == this->report_after)
+		{
+			DBG1(DBG_LIB, "load-tester: live CHILD_SAs=%u", this->children);
+		}
+		else if (!up && this->children)
+		{
+			this->children--;
+		}
 	}
 	return TRUE;
 }
@@ -102,7 +123,8 @@ METHOD(listener_t, ike_state_change, bool,
 METHOD(load_tester_listener_t, get_established, u_int,
 	private_load_tester_listener_t *this)
 {
-	return this->established - this->terminated;
+	u_int down = ref_cur(&this->terminated);
+	return ref_cur(&this->established) - down;
 }
 
 METHOD(load_tester_listener_t, destroy, void,
@@ -120,6 +142,7 @@ load_tester_listener_t *load_tester_listener_create(u_int shutdown_on,
 		.public = {
 			.listener = {
 				.ike_updown = _ike_updown,
+				.child_updown = _child_updown,
 				.ike_state_change = _ike_state_change,
 			},
 			.get_established = _get_established,
@@ -129,6 +152,8 @@ load_tester_listener_t *load_tester_listener_create(u_int shutdown_on,
 					"%s.plugins.load-tester.delete_after_established", FALSE,
 					lib->ns),
 		.shutdown_on = shutdown_on,
+		.report_after = lib->settings->get_int(lib->settings,
+					"%s.plugins.load-tester.report_after", 0, lib->ns),
 		.config = config,
 	);
 

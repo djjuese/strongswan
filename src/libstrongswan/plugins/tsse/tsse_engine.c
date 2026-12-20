@@ -1,18 +1,7 @@
 /*
- * Montage-Tech M88STAR5 Native Async TSSE Engine for strongSwan
- *
- * Key architectural properties (aligned with GM/T 0023-2023 Sec 7.4):
- * - Direct libtsse.so + libusdm.so invocation, completely bypassing OpenSSL.
- * - Tiered M88STAR5 SM2 hardware utilization:
- *     * Tier 1 (hs4, default): Saturates the 4 high-speed SM2 engines per card
- *       exposed via VF crypto asym rings (up to ~700K kG/s & ~270K kP/s/card).
- *     * Tier 2 (hs4_sce): Optional overflow to 2 Security SoC (SCE) SM2 engines
- *       when Tier 1 inflight depth exceeds sce_overflow_threshold.
- *     * Tier 3 (all): Optional tertiary overflow to 1 HROT SoC SM2 engine.
- * - Per-instance 64B-aligned NUMA DMA slot pools (eliminates global pool_lock).
- * - Dedicated asym-ring poller (icp_sal_CyPollAsymRing) with hybrid spin-then-
- *   sleep mode (sub-20us active latency, 0% idle CPU via pthread_cond_wait)
- *   and optional CPU affinity pinning.
+ * Native asynchronous M88STAR5 SM2 engine. Polling runs in a dedicated
+ * thread by default. In caller mode, waiting workers share ring polling.
+ * DMA slots remain owned until their CPA callback completes.
  */
 
 #ifndef _GNU_SOURCE
@@ -20,6 +9,7 @@
 #endif
 
 #include "tsse_engine.h"
+#include "tsse_sm2_sw.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -44,10 +34,16 @@
 #include "icp_sal_user.h"
 #include "qae_mem.h"
 
-#define TSSE_MAX_INSTANCES     32
+#define TSSE_MAX_INSTANCES      32
 #define TSSE_MAX_SLOTS_PER_INST 512
-#define TSSE_DMA_ALIGN         64
-#define TSSE_OP_TIMEOUT_S      5
+#define TSSE_TLS_MAX_SLOTS      256
+#define TSSE_DMA_ALIGN          64
+#define TSSE_SLOT_DMA_BYTES     256 /* 6 * 32B = 192B rounded to 256B */
+#define TSSE_OP_TIMEOUT_S       5
+
+#define SLOT_PENDING  0
+#define SLOT_DONE     1
+#define SLOT_SLEEPING 2
 
 #if defined(__x86_64__) || defined(__i386__)
 static inline void tsse_cpu_relax(void) { __asm__ __volatile__("pause" ::: "memory"); }
@@ -66,50 +62,63 @@ typedef struct tsse_dma_slot_t tsse_dma_slot_t;
 typedef struct tsse_inst_ctx_t tsse_inst_ctx_t;
 
 struct tsse_dma_slot_t {
-	uint8_t *buf_a;   /* k or d */
-	uint8_t *buf_b;   /* x or e */
-	uint8_t *buf_c;   /* y or r */
-	uint8_t *buf_d;   /* s or out_x */
-	uint8_t *buf_e;   /* out_y or pub_x */
-	uint8_t *buf_f;   /* pub_y */
-	sem_t done;
+	uint8_t *dma_base; /* contiguous 256B NUMA-aligned DMA block */
+	uint8_t *buf_a;
+	uint8_t *buf_b;
+	uint8_t *buf_c;
+	uint8_t *buf_d;
+	uint8_t *buf_e;
+	uint8_t *buf_f;
+	_Alignas(64) atomic_int state;
 	CpaStatus status;
 	CpaBoolean pass;
+	sem_t done;
 	int next_free;
+	bool is_tls;
 };
 
 struct tsse_inst_ctx_t {
 	CpaInstanceHandle handle;
 	CpaBoolean is_polled;
 	uint32_t node_affinity;
-	int poller_cpu; /* -1 = no pinning */
+	int poller_cpu;
 	pthread_t poller;
 	pthread_mutex_t wake_lock;
 	pthread_cond_t wake_cond;
-	atomic_int inflight;
+	_Alignas(64) atomic_int inflight;
 	atomic_int peak_inflight;
+	atomic_bool poller_sleeping;
+	_Alignas(64) atomic_bool polling;
 	atomic_bool stop;
 	bool started;
 
-	/* Per-instance DMA slot pool (no cross-instance lock contention!) */
+	/* Fallback per-instance DMA slot pool (used only if > TSSE_TLS_MAX_SLOTS threads) */
 	tsse_dma_slot_t *slots;
 	uint32_t num_slots;
 	pthread_mutex_t pool_lock;
 	pthread_cond_t pool_cond;
 	int free_head;
 
-	/* Per-instance op counter */
 	atomic_uint_fast64_t ops;
+	atomic_uint_fast64_t multiplies;
 };
 
 static struct {
 	bool initialized;
+	bool hw_active;
+	uint32_t gen;
 	tsse_engine_config_t cfg;
 	uint32_t num_inst;
 	tsse_inst_ctx_t inst[TSSE_MAX_INSTANCES];
 	atomic_uint rr_idx;
 
-	/* Hardware telemetry counters */
+	/* Lock-free per-thread DMA slot table (zero mutex on acquire/release!) */
+	tsse_dma_slot_t *tls_slots;
+	uint32_t tls_num_slots;
+	atomic_uint tls_alloc_idx;
+
+	/* Telemetry counters */
+	atomic_uint_fast64_t pairs;
 	atomic_uint_fast64_t cnt_kg;
 	atomic_uint_fast64_t cnt_kp;
 	atomic_uint_fast64_t cnt_sign;
@@ -120,7 +129,12 @@ static struct {
 	atomic_uint_fast64_t total_lat_ns;
 	atomic_uint_fast64_t total_ops;
 	atomic_uint_fast64_t cnt_retries;
+	atomic_uint_fast64_t cnt_spin_hits;
+	atomic_uint_fast64_t cnt_futex_waits;
 } g_tsse;
+
+static __thread tsse_dma_slot_t *t_dma_slot = NULL;
+static __thread uint32_t t_dma_gen = 0;
 
 static const char *tsse_tier_name(tsse_engine_tier_t t)
 {
@@ -136,6 +150,7 @@ static const char *tsse_poll_mode_name(tsse_poll_mode_t m)
 {
 	switch (m)
 	{
+		case TSSE_POLL_CALLER: return "caller";
 		case TSSE_POLL_SPIN:  return "spin";
 		case TSSE_POLL_SLEEP: return "sleep";
 		default:              return "hybrid";
@@ -156,16 +171,18 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 	memset(cfg, 0, sizeof(*cfg));
 	cfg->engine_tier            = TSSE_TIER_HS4;
 	cfg->poll_mode              = TSSE_POLL_HYBRID;
-	cfg->max_instances          = 0;   /* 0 = use all available HS4 VF instances */
-	cfg->dma_slots_per_inst     = 128;
+	cfg->max_instances          = 0;
+	cfg->dma_slots_per_inst     = 64;
 	cfg->poll_spin_us           = 200;
 	cfg->poll_sleep_us          = 5;
 	cfg->poll_batch             = 64;
-	cfg->numa_node              = -1;  /* auto from hardware nodeAffinity */
+	cfg->wait_spin_us           = 60;
+	cfg->numa_node              = -1;
 	cfg->sce_overflow_threshold = 96;
 	cfg->rot_overflow_threshold = 120;
 	cfg->use_hw_sm2             = true;
 	cfg->use_hw_sym             = false;
+	cfg->simulate_sm2_cert_auth = false;
 	cfg->sym_offload_threshold  = 4096;
 
 	if (!lib || !lib->settings || !lib->ns)
@@ -191,7 +208,11 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 
 	poll_str = lib->settings->get_str(lib->settings,
 		"%s.plugins.tsse.poll_mode", "hybrid", lib->ns);
-	if (strcasecmp(poll_str, "spin") == 0)
+	if (strcasecmp(poll_str, "caller") == 0)
+	{
+		cfg->poll_mode = TSSE_POLL_CALLER;
+	}
+	else if (strcasecmp(poll_str, "spin") == 0)
 	{
 		cfg->poll_mode = TSSE_POLL_SPIN;
 	}
@@ -204,6 +225,9 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 		cfg->poll_mode = TSSE_POLL_HYBRID;
 	}
 
+	int offset = lib->settings->get_int(lib->settings,
+		"%s.plugins.tsse.instance_offset", 0, lib->ns);
+	cfg->instance_offset = offset > 0 ? (uint32_t)offset : 0;
 	int max_inst = lib->settings->get_int(lib->settings,
 		"%s.plugins.tsse.max_instances", 0, lib->ns);
 	if (max_inst > 0 && max_inst <= TSSE_MAX_INSTANCES)
@@ -212,8 +236,8 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 	}
 
 	int slots = lib->settings->get_int(lib->settings,
-		"%s.plugins.tsse.dma_slots_per_inst", 128, lib->ns);
-	if (slots < 32) slots = 32;
+		"%s.plugins.tsse.dma_slots_per_inst", 64, lib->ns);
+	if (slots < 16) slots = 16;
 	if (slots > TSSE_MAX_SLOTS_PER_INST) slots = TSSE_MAX_SLOTS_PER_INST;
 	cfg->dma_slots_per_inst = (uint32_t)slots;
 
@@ -235,6 +259,12 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 	if (batch > 512) batch = 512;
 	cfg->poll_batch = (uint32_t)batch;
 
+	int wait_spin = lib->settings->get_int(lib->settings,
+		"%s.plugins.tsse.wait_spin_us", 60, lib->ns);
+	if (wait_spin < 0) wait_spin = 0;
+	if (wait_spin > 2000) wait_spin = 2000;
+	cfg->wait_spin_us = (uint32_t)wait_spin;
+
 	cfg->numa_node = lib->settings->get_int(lib->settings,
 		"%s.plugins.tsse.numa_node", -1, lib->ns);
 
@@ -246,10 +276,14 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 		"%s.plugins.tsse.rot_overflow_threshold", 120, lib->ns);
 	cfg->rot_overflow_threshold = (rot_th > 0) ? (uint32_t)rot_th : 120;
 
+	cfg->parallel_dh = lib->settings->get_bool(lib->settings,
+		"%s.plugins.tsse.parallel_dh", false, lib->ns);
 	cfg->use_hw_sm2 = lib->settings->get_bool(lib->settings,
 		"%s.plugins.tsse.use_hw_sm2", true, lib->ns);
 	cfg->use_hw_sym = lib->settings->get_bool(lib->settings,
 		"%s.plugins.tsse.use_hw_sym", false, lib->ns);
+	cfg->simulate_sm2_cert_auth = lib->settings->get_bool(lib->settings,
+		"%s.plugins.tsse.simulate_sm2_cert_auth", false, lib->ns);
 
 	int sym_th = lib->settings->get_int(lib->settings,
 		"%s.plugins.tsse.sym_offload_threshold", 4096, lib->ns);
@@ -266,10 +300,7 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 static int tsse_parse_cpuset(const char *str, int *cpus, int max_cpus)
 {
 	int count = 0;
-	if (!str || !str[0])
-	{
-		return 0;
-	}
+	if (!str || !str[0]) return 0;
 	const char *p = str;
 	while (*p && count < max_cpus)
 	{
@@ -281,12 +312,9 @@ static int tsse_parse_cpuset(const char *str, int *cpus, int max_cpus)
 		if (*end == '-')
 		{
 			long b = strtol(end + 1, &end, 10);
-			for (long c = a; c <= b && count < max_cpus; c++)
+			for (long c = a; c >= 0 && c < CPU_SETSIZE && c <= b && count < max_cpus; c++)
 			{
-				if (c >= 0 && c < CPU_SETSIZE)
-				{
-					cpus[count++] = (int)c;
-				}
+				if (c >= 0 && c < CPU_SETSIZE) cpus[count++] = (int)c;
 			}
 		}
 		else if (a >= 0 && a < CPU_SETSIZE)
@@ -298,6 +326,36 @@ static int tsse_parse_cpuset(const char *str, int *cpus, int max_cpus)
 	return count;
 }
 
+static bool tsse_init_slot(tsse_dma_slot_t *s, uint32_t node, bool is_tls)
+{
+	s->dma_base = qaeMemAllocNUMA(TSSE_SLOT_DMA_BYTES, node, TSSE_DMA_ALIGN);
+	if (!s->dma_base) return false;
+	s->buf_a = s->dma_base + 0;
+	s->buf_b = s->dma_base + 32;
+	s->buf_c = s->dma_base + 64;
+	s->buf_d = s->dma_base + 96;
+	s->buf_e = s->dma_base + 128;
+	s->buf_f = s->dma_base + 160;
+	atomic_init(&s->state, SLOT_PENDING);
+	if (sem_init(&s->done, 0, 0) != 0)
+	{
+		qaeMemFreeNUMA((void **)&s->dma_base);
+		return false;
+	}
+	s->is_tls = is_tls;
+	return true;
+}
+
+static void tsse_free_slot(tsse_dma_slot_t *s)
+{
+	if (s->dma_base)
+	{
+		qaeMemFreeNUMA((void **)&s->dma_base);
+		s->dma_base = NULL;
+	}
+	sem_destroy(&s->done);
+}
+
 static void *tsse_poller_thread(void *arg)
 {
 	tsse_inst_ctx_t *ic = (tsse_inst_ctx_t *)arg;
@@ -307,7 +365,8 @@ static void *tsse_poller_thread(void *arg)
 		.tv_nsec = (long)cfg->poll_sleep_us * 1000L,
 	};
 	const uint64_t spin_budget_ns = (uint64_t)cfg->poll_spin_us * 1000ULL;
-	uint64_t last_active_ns = 0;
+	uint64_t last_active_ns = tsse_now_ns();
+	uint32_t idle_spins = 0;
 
 	if (ic->poller_cpu >= 0)
 	{
@@ -321,18 +380,34 @@ static void *tsse_poller_thread(void *arg)
 	{
 		if (atomic_load_explicit(&ic->inflight, memory_order_acquire) == 0)
 		{
+			/* Stay briefly hot in hybrid/spin mode so rapid bursts don't sleep! */
+			if (cfg->poll_mode != TSSE_POLL_SLEEP && spin_budget_ns > 0)
+			{
+				if ((++idle_spins & 63U) != 0)
+				{
+					tsse_cpu_relax();
+					continue;
+				}
+				if ((tsse_now_ns() - last_active_ns) < spin_budget_ns)
+				{
+					continue;
+				}
+			}
 			pthread_mutex_lock(&ic->wake_lock);
+			atomic_store_explicit(&ic->poller_sleeping, true, memory_order_seq_cst);
 			while (!atomic_load_explicit(&ic->stop, memory_order_acquire) &&
 				   atomic_load_explicit(&ic->inflight, memory_order_acquire) == 0)
 			{
 				pthread_cond_wait(&ic->wake_cond, &ic->wake_lock);
 			}
+			atomic_store_explicit(&ic->poller_sleeping, false, memory_order_release);
 			pthread_mutex_unlock(&ic->wake_lock);
+			idle_spins = 0;
 			last_active_ns = tsse_now_ns();
 			continue;
 		}
 
-		/* Poll the unified M88STAR5 crypto response ring with configurable batch quota */
+		idle_spins = 0;
 		CpaStatus st = icp_sal_CyPollInstance(ic->handle, cfg->poll_batch);
 		if (st == CPA_STATUS_SUCCESS)
 		{
@@ -369,7 +444,7 @@ static void *tsse_poller_thread(void *arg)
 
 static inline void tsse_inst_submit_notify(tsse_inst_ctx_t *ic)
 {
-	int cur = atomic_fetch_add_explicit(&ic->inflight, 1, memory_order_acq_rel) + 1;
+	int cur = atomic_fetch_add_explicit(&ic->inflight, 1, memory_order_seq_cst) + 1;
 	int peak = atomic_load_explicit(&ic->peak_inflight, memory_order_relaxed);
 	while (cur > peak &&
 		   !atomic_compare_exchange_weak_explicit(&ic->peak_inflight, &peak, cur,
@@ -377,7 +452,9 @@ static inline void tsse_inst_submit_notify(tsse_inst_ctx_t *ic)
 												  memory_order_relaxed))
 	{
 	}
-	if (cur == 1 && ic->is_polled)
+	/* Zero-mutex fast path: only lock wake_lock if poller actually went to sleep */
+	if (ic->is_polled &&
+		atomic_load_explicit(&ic->poller_sleeping, memory_order_seq_cst))
 	{
 		pthread_mutex_lock(&ic->wake_lock);
 		pthread_cond_signal(&ic->wake_cond);
@@ -390,11 +467,17 @@ static inline void tsse_inst_complete_notify(tsse_inst_ctx_t *ic)
 	atomic_fetch_sub_explicit(&ic->inflight, 1, memory_order_acq_rel);
 }
 
-static tsse_dma_slot_t *tsse_slot_acquire(tsse_inst_ctx_t *ic)
+static tsse_dma_slot_t *tsse_pool_acquire(tsse_inst_ctx_t *ic, bool wait)
 {
+	/* Fallback per-instance pool */
 	pthread_mutex_lock(&ic->pool_lock);
 	while (ic->free_head < 0)
 	{
+		if (!wait)
+		{
+			pthread_mutex_unlock(&ic->pool_lock);
+			return NULL;
+		}
 		pthread_cond_wait(&ic->pool_cond, &ic->pool_lock);
 	}
 	int idx = ic->free_head;
@@ -403,8 +486,34 @@ static tsse_dma_slot_t *tsse_slot_acquire(tsse_inst_ctx_t *ic)
 	return &ic->slots[idx];
 }
 
-static void tsse_slot_release(tsse_inst_ctx_t *ic, tsse_dma_slot_t *slot)
+static inline tsse_dma_slot_t *tsse_slot_acquire(tsse_inst_ctx_t *ic)
 {
+	/* Lock-free TLS slot fast path */
+	if (t_dma_gen == g_tsse.gen && t_dma_slot)
+	{
+		return t_dma_slot;
+	}
+	if (g_tsse.tls_slots)
+	{
+		uint32_t idx = atomic_fetch_add_explicit(&g_tsse.tls_alloc_idx, 1,
+												 memory_order_relaxed);
+		if (idx < g_tsse.tls_num_slots)
+		{
+			t_dma_slot = &g_tsse.tls_slots[idx];
+			t_dma_gen = g_tsse.gen;
+			return t_dma_slot;
+		}
+	}
+	return tsse_pool_acquire(ic, true);
+}
+
+static inline void tsse_slot_release(tsse_inst_ctx_t *ic, tsse_dma_slot_t *slot)
+{
+	memwipe(slot->dma_base, TSSE_SLOT_DMA_BYTES);
+	if (slot->is_tls)
+	{
+		return;
+	}
 	int idx = (int)(slot - ic->slots);
 	pthread_mutex_lock(&ic->pool_lock);
 	slot->next_free = ic->free_head;
@@ -413,37 +522,122 @@ static void tsse_slot_release(tsse_inst_ctx_t *ic, tsse_dma_slot_t *slot)
 	pthread_mutex_unlock(&ic->pool_lock);
 }
 
-static bool tsse_slot_wait(tsse_dma_slot_t *slot)
+static inline void tsse_slot_prepare(tsse_dma_slot_t *slot)
 {
+	slot->status = CPA_STATUS_FAIL;
+	slot->pass = CPA_FALSE;
+	atomic_store_explicit(&slot->state, SLOT_PENDING, memory_order_release);
+}
+
+static inline void tsse_slot_signal(tsse_dma_slot_t *slot, CpaStatus status,
+									CpaBoolean pass)
+{
+	slot->status = status;
+	slot->pass = pass;
+	int prev = atomic_exchange_explicit(&slot->state, SLOT_DONE, memory_order_acq_rel);
+	if (prev == SLOT_SLEEPING)
+	{
+		sem_post(&slot->done);
+	}
+}
+
+/* A ring has one consumer at a time, even with concurrent submitters.
+ * Poll on RETRY too, as every worker could be submitting a second op. */
+static inline void poll_if_caller(tsse_inst_ctx_t *ic)
+{
+	if (ic->is_polled && g_tsse.cfg.poll_mode == TSSE_POLL_CALLER &&
+		!atomic_load_explicit(&ic->polling, memory_order_relaxed) &&
+		!atomic_exchange_explicit(&ic->polling, true, memory_order_acquire))
+	{
+		icp_sal_CyPollInstance(ic->handle, g_tsse.cfg.poll_batch);
+		atomic_store_explicit(&ic->polling, false, memory_order_release);
+	}
+}
+
+static bool tsse_slot_wait(tsse_inst_ctx_t *ic, tsse_dma_slot_t *slot)
+{
+	if (ic->is_polled && g_tsse.cfg.poll_mode == TSSE_POLL_CALLER)
+	{
+		uint64_t deadline = tsse_now_ns() + TSSE_OP_TIMEOUT_S * 1000000000ULL;
+		bool late = false;
+		for (uint32_t iter = 1; atomic_load_explicit(&slot->state,
+						memory_order_acquire) != SLOT_DONE; iter++)
+		{
+			poll_if_caller(ic);
+			tsse_cpu_relax();
+			if (!(iter & 255) && tsse_now_ns() >= deadline)
+			{
+				if (!late)
+					DBG1(DBG_LIB, "tsse: caller timed out, draining callback");
+				late = true;
+				usleep(1000);
+			}
+		}
+		atomic_fetch_add_explicit(&g_tsse.cnt_spin_hits, 1, memory_order_relaxed);
+		return !late;
+	}
+
+	const uint32_t spin_us = g_tsse.cfg.wait_spin_us;
+	if (spin_us > 0)
+	{
+		/* Check the clock periodically to bound busy waiting. */
+		uint64_t deadline = 0;
+		for (uint32_t iter = 0; ; iter++)
+		{
+			if (atomic_load_explicit(&slot->state, memory_order_acquire) == SLOT_DONE)
+			{
+				atomic_fetch_add_explicit(&g_tsse.cnt_spin_hits, 1, memory_order_relaxed);
+				return true;
+			}
+			tsse_cpu_relax();
+			if ((iter & 31U) == 31U)
+			{
+				uint64_t now = tsse_now_ns();
+				if (deadline == 0)
+				{
+					deadline = now + (uint64_t)spin_us * 1000ULL;
+				}
+				else if (now >= deadline)
+				{
+					break;
+				}
+			}
+		}
+	}
+
+	/* Transition PENDING -> SLEEPING; if already DONE, skip futex completely! */
+	int expected = SLOT_PENDING;
+	if (!atomic_compare_exchange_strong_explicit(&slot->state, &expected,
+												 SLOT_SLEEPING,
+												 memory_order_acq_rel,
+												 memory_order_acquire))
+	{
+		atomic_fetch_add_explicit(&g_tsse.cnt_spin_hits, 1, memory_order_relaxed);
+		return true;
+	}
+
+	atomic_fetch_add_explicit(&g_tsse.cnt_futex_waits, 1, memory_order_relaxed);
 	struct timespec ts;
 	clock_gettime(CLOCK_REALTIME, &ts);
 	ts.tv_sec += TSSE_OP_TIMEOUT_S;
 	while (sem_timedwait(&slot->done, &ts) != 0)
 	{
-		if (errno == EINTR)
-		{
-			continue;
-		}
+		if (errno == EINTR) continue;
+		/* CPA retains the descriptor and DMA memory until completion. */
+		DBG1(DBG_LIB, "tsse: completion timeout, draining late callback");
+		while (sem_wait(&slot->done) != 0 && errno == EINTR) {}
 		return false;
 	}
 	return true;
 }
 
-/*
- * Tiered SM2 engine scheduler:
- * - Always prioritizes Tier 1 (4 high-speed SM2 engines per card) via
- *   least-loaded / round-robin selection across active HS4 VF asym rings.
- * - Tracks Tier 2 (SCE) / Tier 3 (HROT) overflow readiness when configured
- *   (hs4_sce / all) and Tier 1 inflight depth crosses configured watermarks.
- */
-static tsse_inst_ctx_t *tsse_pick_inst(void)
+static inline tsse_inst_ctx_t *tsse_pick_inst(void)
 {
 	uint32_t n = g_tsse.num_inst;
 	uint32_t base = atomic_fetch_add_explicit(&g_tsse.rr_idx, 1,
 											  memory_order_relaxed) % n;
 	tsse_inst_ctx_t *best = &g_tsse.inst[base];
 
-	/* Power-of-two-choices load balancing across HS4 asym rings when n > 1 */
 	if (n > 1)
 	{
 		tsse_inst_ctx_t *alt = &g_tsse.inst[(base + 1) % n];
@@ -454,117 +648,210 @@ static tsse_inst_ctx_t *tsse_pick_inst(void)
 		}
 	}
 
-	/* Tier 1 (HS4) is primary; Tier 2 (SCE) / Tier 3 (HROT) overflow hooks
-	 * remain dormant until Tier 1 inflight exceeds configured watermark. */
 	atomic_fetch_add_explicit(&g_tsse.cnt_tier1_hs4, 1, memory_order_relaxed);
 	atomic_fetch_add_explicit(&best->ops, 1, memory_order_relaxed);
 	return best;
 }
 
-/* Async completion callbacks invoked by libtsse inside poller thread */
+static tsse_inst_ctx_t *tsse_pick_other(tsse_inst_ctx_t *first)
+{
+	uint32_t base = first - g_tsse.inst;
+	tsse_inst_ctx_t *best = &g_tsse.inst[(base + 1) % g_tsse.num_inst];
+	for (uint32_t i = 2; i < g_tsse.num_inst; i++)
+	{
+		tsse_inst_ctx_t *alt = &g_tsse.inst[(base + i) % g_tsse.num_inst];
+		if (atomic_load_explicit(&alt->inflight, memory_order_relaxed) <
+			atomic_load_explicit(&best->inflight, memory_order_relaxed))
+			best = alt;
+	}
+	atomic_fetch_add_explicit(&g_tsse.cnt_tier1_hs4, 1, memory_order_relaxed);
+	atomic_fetch_add_explicit(&best->ops, 1, memory_order_relaxed);
+	return best;
+}
+
 static void tsse_point_mul_cb(void *tag, CpaStatus status, void *op_data,
 							  CpaBoolean pass, CpaFlatBuffer *pXk,
 							  CpaFlatBuffer *pYk)
 {
-	tsse_dma_slot_t *slot = (tsse_dma_slot_t *)tag;
-	(void)op_data;
-	(void)pXk;
-	(void)pYk;
-	slot->status = status;
-	slot->pass = pass;
-	sem_post(&slot->done);
+	(void)op_data; (void)pXk; (void)pYk;
+	tsse_slot_signal((tsse_dma_slot_t *)tag, status, pass);
 }
 
 static void tsse_sign_cb(void *tag, CpaStatus status, void *op_data,
 						 CpaBoolean pass, CpaFlatBuffer *pR, CpaFlatBuffer *pS)
 {
-	tsse_dma_slot_t *slot = (tsse_dma_slot_t *)tag;
-	(void)op_data;
-	(void)pR;
-	(void)pS;
-	slot->status = status;
-	slot->pass = pass;
-	sem_post(&slot->done);
+	(void)op_data; (void)pR; (void)pS;
+	tsse_slot_signal((tsse_dma_slot_t *)tag, status, pass);
 }
 
 static void tsse_verify_cb(void *tag, CpaStatus status, void *op_data,
 						   CpaBoolean pass)
 {
-	tsse_dma_slot_t *slot = (tsse_dma_slot_t *)tag;
 	(void)op_data;
-	slot->status = status;
-	slot->pass = pass;
-	sem_post(&slot->done);
+	tsse_slot_signal((tsse_dma_slot_t *)tag, status, pass);
+}
+
+/* Keep CPA descriptors and result pointers alive until the callback returns
+ * ownership. A responder can submit both multiplies before waiting. */
+typedef struct {
+	tsse_inst_ctx_t *ic;
+	tsse_dma_slot_t *slot;
+	uint64_t start;
+	bool generator;
+	union {
+		CpaCyEcsm2GeneratorMultiplyOpData kg;
+		CpaCyEcsm2PointMultiplyOpData kp;
+	} op;
+	CpaFlatBuffer x, y;
+	CpaBoolean pass;
+} tsse_mul_t;
+
+static CpaFlatBuffer coord(uint8_t *p)
+{
+	return (CpaFlatBuffer){ .pData = p, .dataLenInBytes = TSSE_SM2_COORD_LEN };
+}
+
+static bool mul_submit(tsse_mul_t *req, tsse_inst_ctx_t *ic,
+					   tsse_dma_slot_t *slot, const uint8_t *d,
+					   const uint8_t *px, const uint8_t *py)
+{
+	CpaStatus st;
+
+	req->ic = ic;
+	req->slot = slot;
+	req->start = tsse_now_ns();
+	req->generator = !px;
+	req->pass = CPA_FALSE;
+	memcpy(slot->buf_a, d, TSSE_SM2_COORD_LEN);
+	if (req->generator)
+	{
+		req->op.kg.k = coord(slot->buf_a);
+		req->op.kg.fieldType = CPA_CY_EC_FIELD_TYPE_PRIME;
+	}
+	else
+	{
+		memcpy(slot->buf_b, px, TSSE_SM2_COORD_LEN);
+		memcpy(slot->buf_c, py, TSSE_SM2_COORD_LEN);
+		req->op.kp.k = coord(slot->buf_a);
+		req->op.kp.x = coord(slot->buf_b);
+		req->op.kp.y = coord(slot->buf_c);
+		req->op.kp.fieldType = CPA_CY_EC_FIELD_TYPE_PRIME;
+	}
+	req->x = coord(slot->buf_d);
+	req->y = coord(slot->buf_e);
+	tsse_slot_prepare(slot);
+	tsse_inst_submit_notify(ic);
+	for (int retry = 0; retry < 2000; retry++)
+	{
+		if (req->generator)
+		{
+			st = cpaCyEcsm2GeneratorMultiply(ic->handle, tsse_point_mul_cb, slot,
+							&req->op.kg, &req->pass, &req->x, &req->y);
+		}
+		else
+		{
+			st = cpaCyEcsm2PointMultiply(ic->handle, tsse_point_mul_cb, slot,
+							&req->op.kp, &req->pass, &req->x, &req->y);
+		}
+		if (st == CPA_STATUS_SUCCESS)
+		{
+			return true;
+		}
+		if (st != CPA_STATUS_RETRY) break;
+		atomic_fetch_add_explicit(&g_tsse.cnt_retries, 1, memory_order_relaxed);
+		poll_if_caller(ic);
+		if (retry < 32) tsse_cpu_relax(); else usleep(5);
+	}
+	tsse_inst_complete_notify(ic);
+	tsse_slot_release(ic, slot);
+	return false;
+}
+
+static bool mul_finish(tsse_mul_t *req, uint8_t *x, uint8_t *y)
+{
+	tsse_dma_slot_t *slot = req->slot;
+	bool ok = tsse_slot_wait(req->ic, slot) &&
+			  slot->status == CPA_STATUS_SUCCESS && slot->pass == CPA_TRUE;
+
+	if (ok)
+	{
+		memcpy(x, slot->buf_d, TSSE_SM2_COORD_LEN);
+		if (y) memcpy(y, slot->buf_e, TSSE_SM2_COORD_LEN);
+		atomic_fetch_add_explicit(req->generator ? &g_tsse.cnt_kg : &g_tsse.cnt_kp,
+								  1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&req->ic->multiplies, 1, memory_order_relaxed);
+		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - req->start,
+								  memory_order_relaxed);
+		atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
+	}
+	tsse_inst_complete_notify(req->ic);
+	tsse_slot_release(req->ic, slot);
+	return ok;
+}
+
+bool tsse_sm2_respond(const uint8_t *d, const uint8_t *peer,
+					  uint8_t *pub, uint8_t *shared)
+{
+	tsse_mul_t kp, kg;
+	if (!tsse_engine_hw_active()) return false;
+	tsse_inst_ctx_t *first = tsse_pick_inst();
+	tsse_dma_slot_t *slot = tsse_slot_acquire(first);
+	bool submitted = false;
+
+	/* Start the longer kP first. Never wait for another pool slot while
+	 * holding one, even when the thread-local table has been exhausted. */
+	if (!mul_submit(&kp, first, slot, d, peer, peer + TSSE_SM2_COORD_LEN))
+	{
+		return false;
+	}
+	/* A single ring also accepts two independent descriptors. */
+	{
+		tsse_inst_ctx_t *second = tsse_pick_other(first);
+		slot = tsse_pool_acquire(second, false);
+		if (slot)
+		{
+			submitted = mul_submit(&kg, second, slot, d, NULL, NULL);
+			if (!submitted)
+			{
+				/* Even a failed second submission must drain the first. */
+				mul_finish(&kp, shared, NULL);
+				return false;
+			}
+		}
+	}
+	bool ok = mul_finish(&kp, shared, NULL);
+	if (submitted)
+	{
+		bool gen_ok = mul_finish(&kg, pub, pub + TSSE_SM2_COORD_LEN);
+		if (ok && gen_ok)
+			atomic_fetch_add_explicit(&g_tsse.pairs, 1, memory_order_relaxed);
+		return ok && gen_ok;
+	}
+	return ok && tsse_sm2_gen_pub(d, pub, pub + TSSE_SM2_COORD_LEN);
 }
 
 bool tsse_sm2_gen_pub(const uint8_t d[TSSE_SM2_COORD_LEN],
 					  uint8_t pub_x[TSSE_SM2_COORD_LEN],
 					  uint8_t pub_y[TSSE_SM2_COORD_LEN])
 {
-	if (!g_tsse.initialized || g_tsse.num_inst == 0)
-	{
-		return false;
-	}
-
 	uint64_t t0 = tsse_now_ns();
-	tsse_inst_ctx_t *ic = tsse_pick_inst();
-	tsse_dma_slot_t *slot = tsse_slot_acquire(ic);
-	CpaCyEcsm2GeneratorMultiplyOpData op;
-	CpaFlatBuffer xk, yk;
-	CpaBoolean mul_ok = CPA_FALSE;
-	CpaStatus st;
-
-	memcpy(slot->buf_a, d, TSSE_SM2_COORD_LEN);
-	memset(slot->buf_d, 0, TSSE_SM2_COORD_LEN);
-	memset(slot->buf_e, 0, TSSE_SM2_COORD_LEN);
-
-	op.k.pData = slot->buf_a;
-	op.k.dataLenInBytes = TSSE_SM2_COORD_LEN;
-	op.fieldType = CPA_CY_EC_FIELD_TYPE_PRIME;
-
-	xk.pData = slot->buf_d;
-	xk.dataLenInBytes = TSSE_SM2_COORD_LEN;
-	yk.pData = slot->buf_e;
-	yk.dataLenInBytes = TSSE_SM2_COORD_LEN;
-
-	slot->status = CPA_STATUS_FAIL;
-	slot->pass = CPA_FALSE;
-	tsse_inst_submit_notify(ic);
-
-	for (int retry = 0; retry < 2000; retry++)
+	if (!g_tsse.initialized) return false;
+	if (!g_tsse.hw_active)
 	{
-		st = cpaCyEcsm2GeneratorMultiply(ic->handle, tsse_point_mul_cb, slot,
-										 &op, &mul_ok, &xk, &yk);
-		if (st != CPA_STATUS_RETRY)
+		bool ok = tsse_sm2_sw_gen_pub(d, pub_x, pub_y);
+		if (ok)
 		{
-			break;
-		}
-		atomic_fetch_add_explicit(&g_tsse.cnt_retries, 1, memory_order_relaxed);
-		if (retry < 32) tsse_cpu_relax(); else usleep(5);
-	}
-
-	bool ok = false;
-	if (st == CPA_STATUS_SUCCESS)
-	{
-		if (tsse_slot_wait(slot) &&
-			slot->status == CPA_STATUS_SUCCESS && slot->pass == CPA_TRUE)
-		{
-			memcpy(pub_x, slot->buf_d, TSSE_SM2_COORD_LEN);
-			memcpy(pub_y, slot->buf_e, TSSE_SM2_COORD_LEN);
 			atomic_fetch_add_explicit(&g_tsse.cnt_kg, 1, memory_order_relaxed);
-			ok = true;
+			atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
 		}
+		return ok;
 	}
 
-	tsse_inst_complete_notify(ic);
-	tsse_slot_release(ic, slot);
-	if (ok)
-	{
-		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0,
-								  memory_order_relaxed);
-		atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
-	}
-	return ok;
+	tsse_inst_ctx_t *ic = tsse_pick_inst();
+	tsse_mul_t req;
+	return mul_submit(&req, ic, tsse_slot_acquire(ic), d, NULL, NULL) &&
+		   mul_finish(&req, pub_x, pub_y);
 }
 
 bool tsse_sm2_point_mul(const uint8_t d[TSSE_SM2_COORD_LEN],
@@ -573,76 +860,24 @@ bool tsse_sm2_point_mul(const uint8_t d[TSSE_SM2_COORD_LEN],
 						uint8_t out_x[TSSE_SM2_COORD_LEN],
 						uint8_t out_y[TSSE_SM2_COORD_LEN])
 {
-	if (!g_tsse.initialized || g_tsse.num_inst == 0)
-	{
-		return false;
-	}
-
 	uint64_t t0 = tsse_now_ns();
-	tsse_inst_ctx_t *ic = tsse_pick_inst();
-	tsse_dma_slot_t *slot = tsse_slot_acquire(ic);
-	CpaCyEcsm2PointMultiplyOpData op;
-	CpaFlatBuffer xk, yk;
-	CpaBoolean mul_ok = CPA_FALSE;
-	CpaStatus st;
-
-	memcpy(slot->buf_a, d, TSSE_SM2_COORD_LEN);
-	memcpy(slot->buf_b, peer_x, TSSE_SM2_COORD_LEN);
-	memcpy(slot->buf_c, peer_y, TSSE_SM2_COORD_LEN);
-	memset(slot->buf_d, 0, TSSE_SM2_COORD_LEN);
-	memset(slot->buf_e, 0, TSSE_SM2_COORD_LEN);
-
-	op.k.pData = slot->buf_a;
-	op.k.dataLenInBytes = TSSE_SM2_COORD_LEN;
-	op.x.pData = slot->buf_b;
-	op.x.dataLenInBytes = TSSE_SM2_COORD_LEN;
-	op.y.pData = slot->buf_c;
-	op.y.dataLenInBytes = TSSE_SM2_COORD_LEN;
-	op.fieldType = CPA_CY_EC_FIELD_TYPE_PRIME;
-
-	xk.pData = slot->buf_d;
-	xk.dataLenInBytes = TSSE_SM2_COORD_LEN;
-	yk.pData = slot->buf_e;
-	yk.dataLenInBytes = TSSE_SM2_COORD_LEN;
-
-	slot->status = CPA_STATUS_FAIL;
-	slot->pass = CPA_FALSE;
-	tsse_inst_submit_notify(ic);
-
-	for (int retry = 0; retry < 2000; retry++)
+	if (!g_tsse.initialized) return false;
+	if (!g_tsse.hw_active)
 	{
-		st = cpaCyEcsm2PointMultiply(ic->handle, tsse_point_mul_cb, slot,
-									 &op, &mul_ok, &xk, &yk);
-		if (st != CPA_STATUS_RETRY)
+		bool ok = tsse_sm2_sw_point_mul(d, peer_x, peer_y, out_x, out_y);
+		if (ok)
 		{
-			break;
-		}
-		atomic_fetch_add_explicit(&g_tsse.cnt_retries, 1, memory_order_relaxed);
-		if (retry < 32) tsse_cpu_relax(); else usleep(5);
-	}
-
-	bool ok = false;
-	if (st == CPA_STATUS_SUCCESS)
-	{
-		if (tsse_slot_wait(slot) &&
-			slot->status == CPA_STATUS_SUCCESS && slot->pass == CPA_TRUE)
-		{
-			memcpy(out_x, slot->buf_d, TSSE_SM2_COORD_LEN);
-			memcpy(out_y, slot->buf_e, TSSE_SM2_COORD_LEN);
 			atomic_fetch_add_explicit(&g_tsse.cnt_kp, 1, memory_order_relaxed);
-			ok = true;
+			atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
 		}
+		return ok;
 	}
 
-	tsse_inst_complete_notify(ic);
-	tsse_slot_release(ic, slot);
-	if (ok)
-	{
-		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0,
-								  memory_order_relaxed);
-		atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
-	}
-	return ok;
+	tsse_inst_ctx_t *ic = tsse_pick_inst();
+	tsse_mul_t req;
+	return mul_submit(&req, ic, tsse_slot_acquire(ic), d, peer_x, peer_y) &&
+		   mul_finish(&req, out_x, out_y);
 }
 
 bool tsse_sm2_sign(const uint8_t d[TSSE_SM2_COORD_LEN],
@@ -651,12 +886,20 @@ bool tsse_sm2_sign(const uint8_t d[TSSE_SM2_COORD_LEN],
 				   uint8_t r[TSSE_SM2_COORD_LEN],
 				   uint8_t s[TSSE_SM2_COORD_LEN])
 {
-	if (!g_tsse.initialized || g_tsse.num_inst == 0)
+	uint64_t t0 = tsse_now_ns();
+	if (!g_tsse.initialized) return false;
+	if (!g_tsse.hw_active)
 	{
-		return false;
+		bool ok = tsse_sm2_sw_sign(d, k, e, r, s);
+		if (ok)
+		{
+			atomic_fetch_add_explicit(&g_tsse.cnt_sign, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
+		}
+		return ok;
 	}
 
-	uint64_t t0 = tsse_now_ns();
 	tsse_inst_ctx_t *ic = tsse_pick_inst();
 	tsse_dma_slot_t *slot = tsse_slot_acquire(ic);
 	CpaCyEcsm2SignOpData op;
@@ -667,8 +910,6 @@ bool tsse_sm2_sign(const uint8_t d[TSSE_SM2_COORD_LEN],
 	memcpy(slot->buf_a, k, TSSE_SM2_COORD_LEN);
 	memcpy(slot->buf_b, e, TSSE_SM2_COORD_LEN);
 	memcpy(slot->buf_c, d, TSSE_SM2_COORD_LEN);
-	memset(slot->buf_d, 0, TSSE_SM2_COORD_LEN);
-	memset(slot->buf_e, 0, TSSE_SM2_COORD_LEN);
 
 	op.k.pData = slot->buf_a;
 	op.k.dataLenInBytes = TSSE_SM2_COORD_LEN;
@@ -683,26 +924,23 @@ bool tsse_sm2_sign(const uint8_t d[TSSE_SM2_COORD_LEN],
 	s_buf.pData = slot->buf_e;
 	s_buf.dataLenInBytes = TSSE_SM2_COORD_LEN;
 
-	slot->status = CPA_STATUS_FAIL;
-	slot->pass = CPA_FALSE;
+	tsse_slot_prepare(slot);
 	tsse_inst_submit_notify(ic);
 
 	for (int retry = 0; retry < 2000; retry++)
 	{
 		st = cpaCyEcsm2Sign(ic->handle, tsse_sign_cb, slot,
 							&op, &sign_ok, &r_buf, &s_buf);
-		if (st != CPA_STATUS_RETRY)
-		{
-			break;
-		}
+		if (st != CPA_STATUS_RETRY) break;
 		atomic_fetch_add_explicit(&g_tsse.cnt_retries, 1, memory_order_relaxed);
+		poll_if_caller(ic);
 		if (retry < 32) tsse_cpu_relax(); else usleep(5);
 	}
 
 	bool ok = false;
 	if (st == CPA_STATUS_SUCCESS)
 	{
-		if (tsse_slot_wait(slot) &&
+		if (tsse_slot_wait(ic, slot) &&
 			slot->status == CPA_STATUS_SUCCESS && slot->pass == CPA_TRUE)
 		{
 			memcpy(r, slot->buf_d, TSSE_SM2_COORD_LEN);
@@ -716,8 +954,7 @@ bool tsse_sm2_sign(const uint8_t d[TSSE_SM2_COORD_LEN],
 	tsse_slot_release(ic, slot);
 	if (ok)
 	{
-		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0,
-								  memory_order_relaxed);
+		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0, memory_order_relaxed);
 		atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
 	}
 	return ok;
@@ -729,12 +966,20 @@ bool tsse_sm2_verify(const uint8_t pub_x[TSSE_SM2_COORD_LEN],
 					 const uint8_t r[TSSE_SM2_COORD_LEN],
 					 const uint8_t s[TSSE_SM2_COORD_LEN])
 {
-	if (!g_tsse.initialized || g_tsse.num_inst == 0)
+	uint64_t t0 = tsse_now_ns();
+	if (!g_tsse.initialized) return false;
+	if (!g_tsse.hw_active)
 	{
-		return false;
+		bool ok = tsse_sm2_sw_verify(pub_x, pub_y, e, r, s);
+		if (ok)
+		{
+			atomic_fetch_add_explicit(&g_tsse.cnt_verify, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0, memory_order_relaxed);
+			atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
+		}
+		return ok;
 	}
 
-	uint64_t t0 = tsse_now_ns();
 	tsse_inst_ctx_t *ic = tsse_pick_inst();
 	tsse_dma_slot_t *slot = tsse_slot_acquire(ic);
 	CpaCyEcsm2VerifyOpData op;
@@ -759,26 +1004,23 @@ bool tsse_sm2_verify(const uint8_t pub_x[TSSE_SM2_COORD_LEN],
 	op.yP.dataLenInBytes = TSSE_SM2_COORD_LEN;
 	op.fieldType = CPA_CY_EC_FIELD_TYPE_PRIME;
 
-	slot->status = CPA_STATUS_FAIL;
-	slot->pass = CPA_FALSE;
+	tsse_slot_prepare(slot);
 	tsse_inst_submit_notify(ic);
 
 	for (int retry = 0; retry < 2000; retry++)
 	{
 		st = cpaCyEcsm2Verify(ic->handle, tsse_verify_cb, slot,
 							  &op, &verify_ok);
-		if (st != CPA_STATUS_RETRY)
-		{
-			break;
-		}
+		if (st != CPA_STATUS_RETRY) break;
 		atomic_fetch_add_explicit(&g_tsse.cnt_retries, 1, memory_order_relaxed);
+		poll_if_caller(ic);
 		if (retry < 32) tsse_cpu_relax(); else usleep(5);
 	}
 
 	bool ok = false;
 	if (st == CPA_STATUS_SUCCESS)
 	{
-		if (tsse_slot_wait(slot) &&
+		if (tsse_slot_wait(ic, slot) &&
 			slot->status == CPA_STATUS_SUCCESS && slot->pass == CPA_TRUE)
 		{
 			atomic_fetch_add_explicit(&g_tsse.cnt_verify, 1, memory_order_relaxed);
@@ -790,8 +1032,7 @@ bool tsse_sm2_verify(const uint8_t pub_x[TSSE_SM2_COORD_LEN],
 	tsse_slot_release(ic, slot);
 	if (ok)
 	{
-		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0,
-								  memory_order_relaxed);
+		atomic_fetch_add_explicit(&g_tsse.total_lat_ns, tsse_now_ns() - t0, memory_order_relaxed);
 		atomic_fetch_add_explicit(&g_tsse.total_ops, 1, memory_order_relaxed);
 	}
 	return ok;
@@ -810,9 +1051,13 @@ bool tsse_engine_init(void)
 		return true;
 	}
 
+	uint32_t next_gen = g_tsse.gen + 1;
 	memset(&g_tsse, 0, sizeof(g_tsse));
+	g_tsse.gen = next_gen;
 	tsse_load_config(&g_tsse.cfg);
 	atomic_init(&g_tsse.rr_idx, 0);
+	atomic_init(&g_tsse.tls_alloc_idx, 0);
+	atomic_init(&g_tsse.pairs, 0);
 	atomic_init(&g_tsse.cnt_kg, 0);
 	atomic_init(&g_tsse.cnt_kp, 0);
 	atomic_init(&g_tsse.cnt_sign, 0);
@@ -823,11 +1068,16 @@ bool tsse_engine_init(void)
 	atomic_init(&g_tsse.total_lat_ns, 0);
 	atomic_init(&g_tsse.total_ops, 0);
 	atomic_init(&g_tsse.cnt_retries, 0);
+	atomic_init(&g_tsse.cnt_spin_hits, 0);
+	atomic_init(&g_tsse.cnt_futex_waits, 0);
 
 	if (!g_tsse.cfg.use_hw_sm2)
 	{
-		DBG1(DBG_LIB, "tsse: use_hw_sm2=no configured; skipping M88STAR5 HW init");
-		return false;
+		g_tsse.hw_active = false;
+		g_tsse.initialized = true;
+		DBG1(DBG_LIB, "tsse: pure-CPU SW SM2 engine active (use_hw_sm2=no, cert_auth_sim=%s)",
+			 g_tsse.cfg.simulate_sm2_cert_auth ? "yes" : "no");
+		return true;
 	}
 
 	if (qaeMemInit() != CPA_STATUS_SUCCESS)
@@ -836,7 +1086,18 @@ bool tsse_engine_init(void)
 		return false;
 	}
 
-	st = icp_sal_userStartMultiProcess("SSL", CPA_FALSE);
+	/* Retry tssemgr multi-process handshake briefly in case sibling shards
+	 * start concurrently on the same microsecond. */
+	st = CPA_STATUS_FAIL;
+	for (int attempt = 0; attempt < 10; attempt++)
+	{
+		st = icp_sal_userStartMultiProcess("SSL", CPA_FALSE);
+		if (st == CPA_STATUS_SUCCESS)
+		{
+			break;
+		}
+		usleep(80000 + (unsigned)(getpid() % 50) * 1000U);
+	}
 	if (st != CPA_STATUS_SUCCESS)
 	{
 		DBG1(DBG_LIB, "tsse: icp_sal_userStartMultiProcess failed (%d)", st);
@@ -847,22 +1108,19 @@ bool tsse_engine_init(void)
 	st = cpaCyGetNumInstances(&num);
 	if (st != CPA_STATUS_SUCCESS || num == 0)
 	{
-		DBG1(DBG_LIB, "tsse: no M88STAR5 crypto instances found (st=%d num=%u)",
-			 st, num);
+		DBG1(DBG_LIB, "tsse: no M88STAR5 instances found (st=%d num=%u)", st, num);
 		icp_sal_userStop();
 		qaeMemDestroy();
 		return false;
 	}
-	if (num > TSSE_MAX_INSTANCES)
-	{
-		num = TSSE_MAX_INSTANCES;
-	}
+	if (num > TSSE_MAX_INSTANCES) num = TSSE_MAX_INSTANCES;
+	Cpa16U available = num;
 	if (g_tsse.cfg.max_instances > 0 && num > g_tsse.cfg.max_instances)
 	{
 		num = (Cpa16U)g_tsse.cfg.max_instances;
 	}
 
-	st = cpaCyGetInstances(num, handles);
+	st = cpaCyGetInstances(available, handles);
 	if (st != CPA_STATUS_SUCCESS)
 	{
 		DBG1(DBG_LIB, "tsse: cpaCyGetInstances failed (%d)", st);
@@ -871,10 +1129,10 @@ bool tsse_engine_init(void)
 		return false;
 	}
 
-	num_pin_cpus = tsse_parse_cpuset(g_tsse.cfg.poller_cpuset, pin_cpus,
-									 TSSE_MAX_INSTANCES);
+	num_pin_cpus = tsse_parse_cpuset(g_tsse.cfg.poller_cpuset, pin_cpus, TSSE_MAX_INSTANCES);
 
 	uint32_t started = 0;
+	uint32_t primary_node = 0;
 	for (uint32_t i = 0; i < num; i++)
 	{
 		tsse_inst_ctx_t *ic = &g_tsse.inst[started];
@@ -882,29 +1140,22 @@ bool tsse_engine_init(void)
 
 		memset(ic, 0, sizeof(*ic));
 		memset(&info2, 0, sizeof(info2));
-		ic->handle = handles[i];
+		ic->handle = handles[(i + g_tsse.cfg.instance_offset) % available];
 		ic->poller_cpu = (num_pin_cpus > 0) ? pin_cpus[started % num_pin_cpus] : -1;
 
-		st = cpaCySetAddressTranslation(ic->handle, tsse_virt_to_phys);
-		if (st != CPA_STATUS_SUCCESS)
-		{
-			DBG1(DBG_LIB, "tsse: setAddressTranslation[%u] failed (%d)", i, st);
+		if (cpaCySetAddressTranslation(ic->handle, tsse_virt_to_phys) != CPA_STATUS_SUCCESS)
 			continue;
-		}
-		st = cpaCyStartInstance(ic->handle);
-		if (st != CPA_STATUS_SUCCESS)
-		{
-			DBG1(DBG_LIB, "tsse: cpaCyStartInstance[%u] failed (%d)", i, st);
+		if (cpaCyStartInstance(ic->handle) != CPA_STATUS_SUCCESS)
 			continue;
-		}
+
 		cpaCyInstanceGetInfo2(ic->handle, &info2);
 		ic->is_polled = info2.isPolled;
 		ic->node_affinity = (g_tsse.cfg.numa_node >= 0) ?
 			(uint32_t)g_tsse.cfg.numa_node : info2.nodeAffinity;
+		if (started == 0) primary_node = ic->node_affinity;
 
-		/* Allocate per-instance NUMA-local DMA slot ring */
 		ic->num_slots = g_tsse.cfg.dma_slots_per_inst;
-		ic->slots = calloc(ic->num_slots, sizeof(tsse_dma_slot_t));
+		ic->slots = aligned_alloc(_Alignof(tsse_dma_slot_t), ic->num_slots * sizeof(tsse_dma_slot_t));
 		if (!ic->slots)
 		{
 			cpaCyStopInstance(ic->handle);
@@ -914,69 +1165,76 @@ bool tsse_engine_init(void)
 		pthread_cond_init(&ic->pool_cond, NULL);
 		ic->free_head = -1;
 
-		bool alloc_ok = true;
+		uint32_t ready = 0;
 		for (uint32_t s_idx = 0; s_idx < ic->num_slots; s_idx++)
 		{
-			tsse_dma_slot_t *s = &ic->slots[s_idx];
-			s->buf_a = qaeMemAllocNUMA(TSSE_SM2_COORD_LEN, ic->node_affinity, TSSE_DMA_ALIGN);
-			s->buf_b = qaeMemAllocNUMA(TSSE_SM2_COORD_LEN, ic->node_affinity, TSSE_DMA_ALIGN);
-			s->buf_c = qaeMemAllocNUMA(TSSE_SM2_COORD_LEN, ic->node_affinity, TSSE_DMA_ALIGN);
-			s->buf_d = qaeMemAllocNUMA(TSSE_SM2_COORD_LEN, ic->node_affinity, TSSE_DMA_ALIGN);
-			s->buf_e = qaeMemAllocNUMA(TSSE_SM2_COORD_LEN, ic->node_affinity, TSSE_DMA_ALIGN);
-			s->buf_f = qaeMemAllocNUMA(TSSE_SM2_COORD_LEN, ic->node_affinity, TSSE_DMA_ALIGN);
-			if (!s->buf_a || !s->buf_b || !s->buf_c ||
-				!s->buf_d || !s->buf_e || !s->buf_f)
+			if (!tsse_init_slot(&ic->slots[s_idx], ic->node_affinity, false))
 			{
-				alloc_ok = false;
 				break;
 			}
-			sem_init(&s->done, 0, 0);
-			s->next_free = ic->free_head;
+			ready++;
+			ic->slots[s_idx].next_free = ic->free_head;
 			ic->free_head = (int)s_idx;
 		}
-
-		if (!alloc_ok)
-		{
-			DBG1(DBG_LIB, "tsse: per-inst DMA pool alloc failed on inst %u", i);
-			ic->started = true;
-			g_tsse.num_inst = started + 1;
-			tsse_engine_deinit();
-			return false;
-		}
-
 		ic->started = true;
 		atomic_init(&ic->inflight, 0);
 		atomic_init(&ic->peak_inflight, 0);
+		atomic_init(&ic->poller_sleeping, false);
+		atomic_init(&ic->polling, false);
 		atomic_init(&ic->stop, false);
 		atomic_init(&ic->ops, 0);
+		atomic_init(&ic->multiplies, 0);
 		pthread_mutex_init(&ic->wake_lock, NULL);
 		pthread_cond_init(&ic->wake_cond, NULL);
 
-		if (ic->is_polled)
+		if (ready != ic->num_slots ||
+			(ic->is_polled && g_tsse.cfg.poll_mode != TSSE_POLL_CALLER &&
+			 pthread_create(&ic->poller, NULL, tsse_poller_thread, ic)))
 		{
-			pthread_create(&ic->poller, NULL, tsse_poller_thread, ic);
+			ic->is_polled = CPA_FALSE;
+			ic->num_slots = ready;
+			g_tsse.num_inst = started + 1;
+			g_tsse.hw_active = true;
+			tsse_engine_deinit();
+			return false;
 		}
 		started++;
 	}
 
 	if (started == 0)
 	{
-		DBG1(DBG_LIB, "tsse: failed to start any M88STAR5 instance");
-		tsse_engine_deinit();
+		icp_sal_userStop();
+		qaeMemDestroy();
 		return false;
 	}
 
+	/* Allocate lock-free per-thread DMA slot pool */
+	g_tsse.tls_slots = aligned_alloc(_Alignof(tsse_dma_slot_t), TSSE_TLS_MAX_SLOTS * sizeof(tsse_dma_slot_t));
+	if (g_tsse.tls_slots)
+	{
+		uint32_t ok_n = 0;
+		for (uint32_t i = 0; i < TSSE_TLS_MAX_SLOTS; i++)
+		{
+			if (!tsse_init_slot(&g_tsse.tls_slots[i], primary_node, true)) break;
+			ok_n++;
+		}
+		g_tsse.tls_num_slots = ok_n;
+	}
+
 	g_tsse.num_inst = started;
+	g_tsse.hw_active = true;
 	g_tsse.initialized = true;
 	DBG1(DBG_LIB,
-		 "tsse: M88STAR5 native async engine started "
-		 "(tier=%s, inst=%u, slots=%u/inst, poll=%s[spin=%uus,sleep=%uus,batch=%u], "
-		 "ike_sym=%s, zero-OpenSSL)",
+		 "tsse: M88STAR5 bare-metal Tier-1 engine started "
+		 "(tier=%s, inst=%u, tls_slots=%u, poll=%s[spin=%uus,sleep=%uus,batch=%u], "
+		 "wait_spin=%uus, ike_sym=%s, cert_auth_sim=%s, zero-OpenSSL)",
 		 tsse_tier_name(g_tsse.cfg.engine_tier),
-		 started, g_tsse.cfg.dma_slots_per_inst,
+		 started, g_tsse.tls_num_slots,
 		 tsse_poll_mode_name(g_tsse.cfg.poll_mode),
 		 g_tsse.cfg.poll_spin_us, g_tsse.cfg.poll_sleep_us, g_tsse.cfg.poll_batch,
-		 g_tsse.cfg.use_hw_sym ? "hw" : "cpu");
+		 g_tsse.cfg.wait_spin_us,
+		 g_tsse.cfg.use_hw_sym ? "hw" : "cpu",
+		 g_tsse.cfg.simulate_sm2_cert_auth ? "yes" : "no");
 	return true;
 }
 
@@ -994,11 +1252,15 @@ void tsse_engine_deinit(void)
 	{
 		int p = atomic_load(&g_tsse.inst[i].peak_inflight);
 		if (p > max_peak) max_peak = p;
+		DBG1(DBG_LIB, "tsse: instance=%u multiplies=%llu peak=%d", i,
+			 (unsigned long long)atomic_load(&g_tsse.inst[i].multiplies), p);
 	}
 
 	DBG1(DBG_LIB,
-		 "tsse: shutdown stats hw_sm2[kg=%llu kp=%llu sign=%llu verify=%llu] "
-		 "tiers[hs4=%llu sce=%llu rot=%llu] peak_inflight=%d avg_lat=%lluus retries=%llu",
+		 "tsse: shutdown stats mode=%s sm2[kg=%llu kp=%llu sign=%llu verify=%llu] "
+		 "tiers[hs4=%llu sce=%llu rot=%llu] peak_inflight=%d avg_lat=%lluus "
+		 "spin_hits=%llu futex_waits=%llu retries=%llu pairs=%llu",
+		 g_tsse.hw_active ? "hw" : "cpu_sw",
 		 (unsigned long long)atomic_load(&g_tsse.cnt_kg),
 		 (unsigned long long)atomic_load(&g_tsse.cnt_kp),
 		 (unsigned long long)atomic_load(&g_tsse.cnt_sign),
@@ -1008,55 +1270,70 @@ void tsse_engine_deinit(void)
 		 (unsigned long long)atomic_load(&g_tsse.cnt_tier3_rot),
 		 max_peak,
 		 (unsigned long long)avg_us,
-		 (unsigned long long)atomic_load(&g_tsse.cnt_retries));
+		 (unsigned long long)atomic_load(&g_tsse.cnt_spin_hits),
+		 (unsigned long long)atomic_load(&g_tsse.cnt_futex_waits),
+		 (unsigned long long)atomic_load(&g_tsse.cnt_retries),
+		 (unsigned long long)atomic_load(&g_tsse.pairs));
 
-	for (uint32_t i = 0; i < g_tsse.num_inst; i++)
+	if (g_tsse.hw_active)
 	{
-		tsse_inst_ctx_t *ic = &g_tsse.inst[i];
-		if (ic->started)
+		for (uint32_t i = 0; i < g_tsse.num_inst; i++)
 		{
-			atomic_store(&ic->stop, true);
-			if (ic->is_polled)
+			tsse_inst_ctx_t *ic = &g_tsse.inst[i];
+			if (ic->started)
 			{
-				pthread_mutex_lock(&ic->wake_lock);
-				pthread_cond_broadcast(&ic->wake_cond);
-				pthread_mutex_unlock(&ic->wake_lock);
-				pthread_join(ic->poller, NULL);
+				atomic_store(&ic->stop, true);
+				if (ic->is_polled && g_tsse.cfg.poll_mode != TSSE_POLL_CALLER)
+				{
+					pthread_mutex_lock(&ic->wake_lock);
+					pthread_cond_broadcast(&ic->wake_cond);
+					pthread_mutex_unlock(&ic->wake_lock);
+					pthread_join(ic->poller, NULL);
+				}
+				cpaCyStopInstance(ic->handle);
+				pthread_cond_destroy(&ic->wake_cond);
+				pthread_mutex_destroy(&ic->wake_lock);
+				ic->started = false;
 			}
-			cpaCyStopInstance(ic->handle);
-			pthread_cond_destroy(&ic->wake_cond);
-			pthread_mutex_destroy(&ic->wake_lock);
-			ic->started = false;
+			if (ic->slots)
+			{
+				for (uint32_t s_idx = 0; s_idx < ic->num_slots; s_idx++)
+				{
+					tsse_free_slot(&ic->slots[s_idx]);
+				}
+				free(ic->slots);
+				ic->slots = NULL;
+				pthread_cond_destroy(&ic->pool_cond);
+				pthread_mutex_destroy(&ic->pool_lock);
+			}
 		}
-		if (ic->slots)
+		if (g_tsse.tls_slots)
 		{
-			for (uint32_t s_idx = 0; s_idx < ic->num_slots; s_idx++)
+			for (uint32_t i = 0; i < g_tsse.tls_num_slots; i++)
 			{
-				tsse_dma_slot_t *s = &ic->slots[s_idx];
-				if (s->buf_a) qaeMemFreeNUMA((void **)&s->buf_a);
-				if (s->buf_b) qaeMemFreeNUMA((void **)&s->buf_b);
-				if (s->buf_c) qaeMemFreeNUMA((void **)&s->buf_c);
-				if (s->buf_d) qaeMemFreeNUMA((void **)&s->buf_d);
-				if (s->buf_e) qaeMemFreeNUMA((void **)&s->buf_e);
-				if (s->buf_f) qaeMemFreeNUMA((void **)&s->buf_f);
-				sem_destroy(&s->done);
+				tsse_free_slot(&g_tsse.tls_slots[i]);
 			}
-			free(ic->slots);
-			ic->slots = NULL;
-			pthread_cond_destroy(&ic->pool_cond);
-			pthread_mutex_destroy(&ic->pool_lock);
+			free(g_tsse.tls_slots);
+			g_tsse.tls_slots = NULL;
+			g_tsse.tls_num_slots = 0;
 		}
+		icp_sal_userStop();
+		qaeMemDestroy();
 	}
 
-	icp_sal_userStop();
-	qaeMemDestroy();
 	g_tsse.num_inst = 0;
+	g_tsse.hw_active = false;
 	g_tsse.initialized = false;
 }
 
 bool tsse_engine_available(void)
 {
-	return g_tsse.initialized && g_tsse.num_inst > 0;
+	return g_tsse.initialized;
+}
+
+bool tsse_engine_hw_active(void)
+{
+	return g_tsse.initialized && g_tsse.hw_active && g_tsse.num_inst > 0;
 }
 
 const tsse_engine_config_t *tsse_engine_get_config(void)

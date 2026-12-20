@@ -23,6 +23,9 @@
 #include "load_tester_diffie_hellman.h"
 
 #include <unistd.h>
+#include <errno.h>
+#include <poll.h>
+#include <stdatomic.h>
 
 #include <daemon.h>
 #include <processing/jobs/callback_job.h>
@@ -86,6 +89,11 @@ struct private_load_tester_plugin_t {
 	 */
 	int init_limit;
 
+	/* Optional start gate inherited from the benchmark controller. */
+	int start_fd;
+	bool start_failed;
+	atomic_bool stopping;
+
 	/**
 	 * mutex to lock running field
 	 */
@@ -105,6 +113,38 @@ static job_requeue_t do_load_test(private_load_tester_plugin_t *this)
 	int i, s = 0, ms = 0;
 
 	this->mutex->lock(this->mutex);
+	if (this->start_fd >= 0)
+	{
+		char start = 0;
+		ssize_t n = -1;
+		struct pollfd fd = { .fd = this->start_fd, .events = POLLIN };
+
+		while (!atomic_load(&this->stopping))
+		{
+			int ret = poll(&fd, 1, 100);
+			if (!ret || (ret < 0 && errno == EINTR))
+			{
+				continue;
+			}
+			if (ret > 0)
+			{
+				n = read(this->start_fd, &start, 1);
+				if (n < 0 && errno == EINTR)
+				{
+					continue;
+				}
+			}
+			break;
+		}
+		close(this->start_fd);
+		this->start_fd = -1;
+		this->start_failed = n != 1 || start != 'G';
+	}
+	if (this->start_failed)
+	{
+		this->mutex->unlock(this->mutex);
+		return JOB_REQUEUE_NONE;
+	}
 	this->running++;
 	this->mutex->unlock(this->mutex);
 	if (this->delay)
@@ -113,7 +153,8 @@ static job_requeue_t do_load_test(private_load_tester_plugin_t *this)
 		ms = this->delay % 1000;
 	}
 
-	for (i = 0; this->iterations == 0 || i < this->iterations; i++)
+	for (i = 0; !atomic_load(&this->stopping) &&
+				 (this->iterations == 0 || i < this->iterations); i++)
 	{
 		peer_cfg_t *peer_cfg;
 		child_cfg_t *child_cfg = NULL;
@@ -121,10 +162,18 @@ static job_requeue_t do_load_test(private_load_tester_plugin_t *this)
 
 		if (this->init_limit)
 		{
-			while ((charon->ike_sa_manager->get_count(charon->ike_sa_manager) -
-						this->listener->get_established(this->listener)) >
-					this->init_limit)
+			while (TRUE)
 			{
+				u_int total = charon->ike_sa_manager->get_count(charon->ike_sa_manager);
+				u_int up = this->listener->get_established(this->listener);
+				if (atomic_load(&this->stopping))
+				{
+					goto done;
+				}
+				if (total <= up || total - up < this->init_limit)
+				{
+					break;
+				}
 				if (s)
 				{
 					sleep(s);
@@ -167,6 +216,7 @@ static job_requeue_t do_load_test(private_load_tester_plugin_t *this)
 			usleep(ms * 1000);
 		}
 	}
+done:
 	this->mutex->lock(this->mutex);
 	this->running--;
 	this->condvar->signal(this->condvar);
@@ -214,7 +264,7 @@ static bool register_load_tester(private_load_tester_plugin_t *this,
 	}
 	else
 	{
-		this->iterations = -1;
+		atomic_store(&this->stopping, true);
 		this->mutex->lock(this->mutex);
 		while (this->running)
 		{
@@ -297,10 +347,13 @@ PLUGIN_DEFINE(load_tester)
 							"%s.plugins.load-tester.iterations", 1, lib->ns),
 		.initiators = lib->settings->get_int(lib->settings,
 							"%s.plugins.load-tester.initiators", 0, lib->ns),
+		.start_fd = lib->settings->get_int(lib->settings,
+							"%s.plugins.load-tester.start_fd", -1, lib->ns),
 		.init_limit = lib->settings->get_int(lib->settings,
 							"%s.plugins.load-tester.init_limit", 0, lib->ns),
 		.mutex = mutex_create(MUTEX_TYPE_DEFAULT),
 		.condvar = condvar_create(CONDVAR_TYPE_DEFAULT),
 	);
+	atomic_init(&this->stopping, false);
 	return &this->public.plugin;
 }
