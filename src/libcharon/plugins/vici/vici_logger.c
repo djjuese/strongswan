@@ -92,9 +92,10 @@ static void queue_message(private_vici_logger_t *this, vici_message_t *message)
 	}
 }
 
-METHOD(logger_t, log_, void,
+/* Defer expensive %H/%Y/%R formatting until someone subscribes. */
+METHOD(logger_t, vlog, void,
 	private_vici_logger_t *this, debug_t group, level_t level, int thread,
-	ike_sa_t* ike_sa, const char *msg)
+	ike_sa_t* ike_sa, const char *fmt, va_list args)
 {
 	if (!this->dispatcher->has_event_listeners(this->dispatcher, "log"))
 	{
@@ -120,7 +121,7 @@ METHOD(logger_t, log_, void,
 			builder->add_kv(builder, "ikesa-uniqueid", "%u",
 							ike_sa->get_unique_id(ike_sa));
 		}
-		builder->add_kv(builder, "msg", "%s", msg);
+		builder->vadd_kv(builder, "msg", fmt, args);
 
 		message = builder->finalize(builder);
 		if (message)
@@ -168,7 +169,7 @@ vici_logger_t *vici_logger_create(vici_dispatcher_t *dispatcher)
 	INIT(this,
 		.public = {
 			.logger = {
-				.log = _log_,
+				.vlog = _vlog,
 				.get_level = _get_level,
 			},
 			.destroy = _destroy,

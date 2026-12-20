@@ -74,6 +74,10 @@ struct private_vici_dispatcher_t {
 	 */
 	hashtable_t *events;
 
+	/* Monotonic fast path for command-only clients. Once subscribed,
+	 * always check the event under the mutex, even after disconnect. */
+	bool ever_subscribed;
+
 	/**
 	 * Mutex to lock hashtables
 	 */
@@ -162,6 +166,7 @@ static void register_event(private_vici_dispatcher_t *this, char *name,
 		if (!event->uses)
 		{
 			array_insert(event->clients, ARRAY_TAIL, &id);
+			__atomic_store_n(&this->ever_subscribed, TRUE, __ATOMIC_RELEASE);
 			break;
 		}
 		this->cond->wait(this->cond, this->mutex);
@@ -475,6 +480,10 @@ METHOD(vici_dispatcher_t, has_event_listeners, bool,
 	event_t *event;
 	bool retval = FALSE;
 
+	if (!__atomic_load_n(&this->ever_subscribed, __ATOMIC_ACQUIRE))
+	{
+		return FALSE;
+	}
 	this->mutex->lock(this->mutex);
 	event = this->events->get(this->events, name);
 	if (event)

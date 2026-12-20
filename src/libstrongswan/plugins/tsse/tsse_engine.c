@@ -12,6 +12,7 @@
 #include "tsse_sm2_sw.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1086,10 +1088,15 @@ bool tsse_engine_init(void)
 		return false;
 	}
 
-	/* Retry tssemgr multi-process handshake briefly in case sibling shards
-	 * start concurrently on the same microsecond. */
+	/* Serialize VFIO/tssemgr handshake across shards. Concurrent starts
+	 * otherwise fail with VFIO_DEVICE_RESET / proxy init errors. */
 	st = CPA_STATUS_FAIL;
-	for (int attempt = 0; attempt < 10; attempt++)
+	int vfio_lockfd = open("/tmp/cps13/tsse-vfio.lock", O_CREAT | O_RDWR, 0600);
+	if (vfio_lockfd >= 0)
+	{
+		flock(vfio_lockfd, LOCK_EX);
+	}
+	for (int attempt = 0; attempt < 30; attempt++)
 	{
 		st = icp_sal_userStartMultiProcess("SSL", CPA_FALSE);
 		if (st == CPA_STATUS_SUCCESS)
@@ -1101,6 +1108,11 @@ bool tsse_engine_init(void)
 	if (st != CPA_STATUS_SUCCESS)
 	{
 		DBG1(DBG_LIB, "tsse: icp_sal_userStartMultiProcess failed (%d)", st);
+		if (vfio_lockfd >= 0)
+		{
+			flock(vfio_lockfd, LOCK_UN);
+			close(vfio_lockfd);
+		}
 		qaeMemDestroy();
 		return false;
 	}
@@ -1110,6 +1122,11 @@ bool tsse_engine_init(void)
 	{
 		DBG1(DBG_LIB, "tsse: no M88STAR5 instances found (st=%d num=%u)", st, num);
 		icp_sal_userStop();
+		if (vfio_lockfd >= 0)
+		{
+			flock(vfio_lockfd, LOCK_UN);
+			close(vfio_lockfd);
+		}
 		qaeMemDestroy();
 		return false;
 	}
@@ -1125,6 +1142,11 @@ bool tsse_engine_init(void)
 	{
 		DBG1(DBG_LIB, "tsse: cpaCyGetInstances failed (%d)", st);
 		icp_sal_userStop();
+		if (vfio_lockfd >= 0)
+		{
+			flock(vfio_lockfd, LOCK_UN);
+			close(vfio_lockfd);
+		}
 		qaeMemDestroy();
 		return false;
 	}
@@ -1195,6 +1217,11 @@ bool tsse_engine_init(void)
 			ic->num_slots = ready;
 			g_tsse.num_inst = started + 1;
 			g_tsse.hw_active = true;
+			if (vfio_lockfd >= 0)
+			{
+				flock(vfio_lockfd, LOCK_UN);
+				close(vfio_lockfd);
+			}
 			tsse_engine_deinit();
 			return false;
 		}
@@ -1204,6 +1231,11 @@ bool tsse_engine_init(void)
 	if (started == 0)
 	{
 		icp_sal_userStop();
+		if (vfio_lockfd >= 0)
+		{
+			flock(vfio_lockfd, LOCK_UN);
+			close(vfio_lockfd);
+		}
 		qaeMemDestroy();
 		return false;
 	}
@@ -1224,6 +1256,11 @@ bool tsse_engine_init(void)
 	g_tsse.num_inst = started;
 	g_tsse.hw_active = true;
 	g_tsse.initialized = true;
+	if (vfio_lockfd >= 0)
+	{
+		flock(vfio_lockfd, LOCK_UN);
+		close(vfio_lockfd);
+	}
 	DBG1(DBG_LIB,
 		 "tsse: M88STAR5 bare-metal Tier-1 engine started "
 		 "(tier=%s, inst=%u, tls_slots=%u, poll=%s[spin=%uus,sleep=%uus,batch=%u], "

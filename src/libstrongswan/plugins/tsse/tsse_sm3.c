@@ -19,7 +19,7 @@ struct private_tsse_sm3_t {
 
 static inline uint32_t rotl32(uint32_t x, unsigned int n)
 {
-	return (x << n) | (x >> (32 - n));
+	return (x << n) | (x >> ((32 - n) & 31));
 }
 
 static inline uint32_t load_be32(const uint8_t *p)
@@ -49,7 +49,6 @@ static inline uint32_t p1(uint32_t x)
 static void sm3_compress(uint32_t state[8], const uint8_t block[64])
 {
 	uint32_t w[68];
-	uint32_t w1[64];
 	uint32_t a, b, c, d, e, f, g, h;
 	uint32_t ss1, ss2, tt1, tt2, t;
 	int j;
@@ -58,42 +57,38 @@ static void sm3_compress(uint32_t state[8], const uint8_t block[64])
 	{
 		w[j] = load_be32(block + j * 4);
 	}
-	for (j = 16; j < 68; j++)
-	{
-		w[j] = p1(w[j - 16] ^ w[j - 9] ^ rotl32(w[j - 3], 15)) ^
-			   rotl32(w[j - 13], 7) ^ w[j - 6];
-	}
-	for (j = 0; j < 64; j++)
-	{
-		w1[j] = w[j] ^ w[j + 4];
-	}
-
 	a = state[0]; b = state[1]; c = state[2]; d = state[3];
 	e = state[4]; f = state[5]; g = state[6]; h = state[7];
 
-	for (j = 0; j < 16; j++)
+	/* Expand W[j+16] in parallel with round j. The round needs only
+	 * W[j] and W[j+4], so the schedule stays comfortably ahead. */
+#if defined(__GNUC__) && __GNUC__ >= 8
+#pragma GCC unroll 64
+#endif
+	for (j = 0; j < 64; j++)
 	{
-		t = rotl32(0x79cc4519U, j);
+		uint32_t ff, gg;
+		if (j < 52)
+		{
+			w[j + 16] = p1(w[j] ^ w[j + 7] ^ rotl32(w[j + 13], 15)) ^
+						rotl32(w[j + 3], 7) ^ w[j + 10];
+		}
+		if (j < 16)
+		{
+			t = rotl32(0x79cc4519U, j);
+			ff = a ^ b ^ c;
+			gg = e ^ f ^ g;
+		}
+		else
+		{
+			t = rotl32(0x7a879d8aU, j & 31);
+			ff = (a & b) | (a & c) | (b & c);
+			gg = (e & f) | ((~e) & g);
+		}
 		ss1 = rotl32(rotl32(a, 12) + e + t, 7);
 		ss2 = ss1 ^ rotl32(a, 12);
-		tt1 = (a ^ b ^ c) + d + ss2 + w1[j];
-		tt2 = (e ^ f ^ g) + h + ss1 + w[j];
-		d = c;
-		c = rotl32(b, 9);
-		b = a;
-		a = tt1;
-		h = g;
-		g = rotl32(f, 19);
-		f = e;
-		e = p0(tt2);
-	}
-	for (j = 16; j < 64; j++)
-	{
-		t = rotl32(0x7a879d8aU, j & 31);
-		ss1 = rotl32(rotl32(a, 12) + e + t, 7);
-		ss2 = ss1 ^ rotl32(a, 12);
-		tt1 = ((a & b) | (a & c) | (b & c)) + d + ss2 + w1[j];
-		tt2 = ((e & f) | ((~e) & g)) + h + ss1 + w[j];
+		tt1 = ff + d + ss2 + (w[j] ^ w[j + 4]);
+		tt2 = gg + h + ss1 + w[j];
 		d = c;
 		c = rotl32(b, 9);
 		b = a;
