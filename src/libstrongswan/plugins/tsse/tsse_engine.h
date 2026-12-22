@@ -30,6 +30,7 @@ typedef struct {
 	tsse_engine_tier_t engine_tier;
 	tsse_poll_mode_t poll_mode;
 	uint32_t max_instances;          /* 0 = all discovered HS4 VF instances */
+	uint32_t max_hw_inflight;        /* Anti-HoL per-QP SM2 descriptor cap (0 = unlimited) */
 	uint32_t instance_offset;        /* first local CPA handle for this process */
 	uint32_t dma_slots_per_inst;     /* per-instance fallback DMA slot count */
 	uint32_t poll_spin_us;           /* poller hybrid spin window in us */

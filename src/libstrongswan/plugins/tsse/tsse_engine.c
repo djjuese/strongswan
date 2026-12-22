@@ -174,6 +174,7 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 	cfg->engine_tier            = TSSE_TIER_HS4;
 	cfg->poll_mode              = TSSE_POLL_HYBRID;
 	cfg->max_instances          = 0;
+	cfg->max_hw_inflight        = 0;
 	cfg->dma_slots_per_inst     = 64;
 	cfg->poll_spin_us           = 200;
 	cfg->poll_sleep_us          = 5;
@@ -235,6 +236,13 @@ static void tsse_load_config(tsse_engine_config_t *cfg)
 	if (max_inst > 0 && max_inst <= TSSE_MAX_INSTANCES)
 	{
 		cfg->max_instances = (uint32_t)max_inst;
+	}
+
+	int max_hw = lib->settings->get_int(lib->settings,
+		"%s.plugins.tsse.max_hw_inflight", 0, lib->ns);
+	if (max_hw > 0)
+	{
+		cfg->max_hw_inflight = (uint32_t)max_hw;
 	}
 
 	int slots = lib->settings->get_int(lib->settings,
@@ -444,16 +452,59 @@ static void *tsse_poller_thread(void *arg)
 	return NULL;
 }
 
+/* Anti-HoL hardware queue-depth gate: caps in-flight SM2 descriptors per QP
+ * so co-resident 100G SCC data plane always has free Dispatcher slots. */
+static inline void tsse_anti_hol_acquire(tsse_inst_ctx_t *ic)
+{
+	uint32_t cap = g_tsse.cfg.max_hw_inflight;
+	if (cap == 0)
+	{
+		int cur = atomic_fetch_add_explicit(&ic->inflight, 1, memory_order_seq_cst) + 1;
+		int peak = atomic_load_explicit(&ic->peak_inflight, memory_order_relaxed);
+		while (cur > peak &&
+			   !atomic_compare_exchange_weak_explicit(&ic->peak_inflight, &peak, cur,
+													  memory_order_relaxed,
+													  memory_order_relaxed))
+		{
+		}
+		return;
+	}
+	for (uint32_t spin = 0; ; spin++)
+	{
+		int cur = atomic_load_explicit(&ic->inflight, memory_order_acquire);
+		if (cur < (int)cap)
+		{
+			if (atomic_compare_exchange_weak_explicit(&ic->inflight, &cur, cur + 1,
+													  memory_order_seq_cst,
+													  memory_order_relaxed))
+			{
+				int nw = cur + 1;
+				int peak = atomic_load_explicit(&ic->peak_inflight, memory_order_relaxed);
+				while (nw > peak &&
+					   !atomic_compare_exchange_weak_explicit(&ic->peak_inflight, &peak, nw,
+															  memory_order_relaxed,
+															  memory_order_relaxed))
+				{
+				}
+				return;
+			}
+			continue;
+		}
+		if (ic->is_polled && g_tsse.cfg.poll_mode == TSSE_POLL_CALLER &&
+			!atomic_load_explicit(&ic->polling, memory_order_relaxed) &&
+			!atomic_exchange_explicit(&ic->polling, true, memory_order_acquire))
+		{
+			icp_sal_CyPollInstance(ic->handle, g_tsse.cfg.poll_batch);
+			atomic_store_explicit(&ic->polling, false, memory_order_release);
+		}
+		if (spin < 64) tsse_cpu_relax();
+		else usleep(1);
+	}
+}
+
 static inline void tsse_inst_submit_notify(tsse_inst_ctx_t *ic)
 {
-	int cur = atomic_fetch_add_explicit(&ic->inflight, 1, memory_order_seq_cst) + 1;
-	int peak = atomic_load_explicit(&ic->peak_inflight, memory_order_relaxed);
-	while (cur > peak &&
-		   !atomic_compare_exchange_weak_explicit(&ic->peak_inflight, &peak, cur,
-												  memory_order_relaxed,
-												  memory_order_relaxed))
-	{
-	}
+	tsse_anti_hol_acquire(ic);
 	/* Zero-mutex fast path: only lock wake_lock if poller actually went to sleep */
 	if (ic->is_polled &&
 		atomic_load_explicit(&ic->poller_sleeping, memory_order_seq_cst))
@@ -806,7 +857,8 @@ bool tsse_sm2_respond(const uint8_t *d, const uint8_t *peer,
 	{
 		return false;
 	}
-	/* A single ring also accepts two independent descriptors. */
+	/* A single ring also accepts two independent descriptors unless Anti-HoL cap is 1. */
+	if (g_tsse.cfg.max_hw_inflight == 0 || g_tsse.cfg.max_hw_inflight >= 2 || g_tsse.num_inst > 1)
 	{
 		tsse_inst_ctx_t *second = tsse_pick_other(first);
 		slot = tsse_pool_acquire(second, false);
@@ -1263,10 +1315,10 @@ bool tsse_engine_init(void)
 	}
 	DBG1(DBG_LIB,
 		 "tsse: M88STAR5 bare-metal Tier-1 engine started "
-		 "(tier=%s, inst=%u, tls_slots=%u, poll=%s[spin=%uus,sleep=%uus,batch=%u], "
+		 "(tier=%s, inst=%u, max_hw_inflight=%u, tls_slots=%u, poll=%s[spin=%uus,sleep=%uus,batch=%u], "
 		 "wait_spin=%uus, ike_sym=%s, cert_auth_sim=%s, zero-OpenSSL)",
 		 tsse_tier_name(g_tsse.cfg.engine_tier),
-		 started, g_tsse.tls_num_slots,
+		 started, g_tsse.cfg.max_hw_inflight, g_tsse.tls_num_slots,
 		 tsse_poll_mode_name(g_tsse.cfg.poll_mode),
 		 g_tsse.cfg.poll_spin_us, g_tsse.cfg.poll_sleep_us, g_tsse.cfg.poll_batch,
 		 g_tsse.cfg.wait_spin_us,
